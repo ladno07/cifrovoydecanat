@@ -16,8 +16,22 @@ from app.db.models import Channel
 from app.db.session import get_engine, get_sessionmaker
 from app.dialog.container import build_container
 from app.dialog.workers import run_maintenance, run_periodic
+from app.rag.factory import Rag
 
 log = logging.getLogger(__name__)
+
+
+async def _start_rag(rag: Rag, preload: bool) -> None:
+    """Догрузить модели и проиндексировать документы, оставшиеся в pending."""
+    try:
+        if preload:
+            await asyncio.to_thread(rag.warm_up)
+            log.info("rag models loaded")
+        n = await rag.indexer.index_pending()
+        if n:
+            log.info("indexed %d pending kb documents", n)
+    except Exception:
+        log.exception("rag startup failed")
 
 
 @asynccontextmanager
@@ -64,6 +78,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
         ),
     ]
+    if container.rag is not None:
+        workers.append(asyncio.create_task(_start_rag(container.rag, settings.rag_preload)))
     yield
     for worker in workers:
         worker.cancel()

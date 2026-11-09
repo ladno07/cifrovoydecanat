@@ -2,6 +2,8 @@
 
     uv run python -m app.cli create-staff ivanova --name "Иванова А. А." --role operator
     uv run python -m app.cli evaluate-resolution
+    uv run python -m app.cli kb-import docs/polozhenie.pdf --title "Положение о …" --edition 2025
+    uv run python -m app.cli kb-reindex [--pending | --all]
 
 Пароль спрашивается в терминале и не попадает в историю команд.
 """
@@ -44,6 +46,48 @@ async def _evaluate(_: argparse.Namespace) -> int:
     return 0
 
 
+def _rag():
+    from app.llm.client import get_llm
+    from app.rag.factory import build_rag
+
+    return build_rag(get_settings(), get_sessionmaker(), get_llm())
+
+
+async def _kb_import(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from app.rag.documents import DocumentError, DocumentStore, NewDocument
+
+    path = Path(args.file)
+    store = DocumentStore(get_sessionmaker(), get_settings().kb_storage_dir)
+    try:
+        doc = await store.add(
+            NewDocument(
+                title=args.title or path.stem,
+                edition=args.edition,
+                file_name=path.name,
+                content=await asyncio.to_thread(path.read_bytes),
+            )
+        )
+    except DocumentError as e:
+        print(e, file=sys.stderr)
+        return 1
+    await _rag().indexer.index(str(doc.id))
+    doc = await store.get(doc.id)
+    assert doc is not None
+    print(f"{doc.id} {doc.index_status.value} фрагментов: {doc.chunk_count or 0}")
+    if doc.index_error:
+        print(doc.index_error, file=sys.stderr)
+    return 0 if doc.index_status.value == "indexed" else 1
+
+
+async def _kb_reindex(args: argparse.Namespace) -> int:
+    indexer = _rag().indexer
+    n = await (indexer.index_pending() if args.pending else indexer.reindex_all(not args.all))
+    print(f"Обработано документов: {n}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="app.cli")
     cmds = parser.add_subparsers(dest="cmd", required=True)
@@ -54,6 +98,16 @@ def main() -> int:
     p.set_defaults(func=_create_staff)
     p = cmds.add_parser("evaluate-resolution", help="посчитать признак «решён» сейчас")
     p.set_defaults(func=_evaluate)
+    p = cmds.add_parser("kb-import", help="загрузить документ в базу знаний и проиндексировать")
+    p.add_argument("file")
+    p.add_argument("--title", help="название; по умолчанию — имя файла")
+    p.add_argument("--edition", required=True, help="редакция, например «от 01.09.2025»")
+    p.set_defaults(func=_kb_import)
+    p = cmds.add_parser("kb-reindex", help="переиндексировать документы базы знаний")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--pending", action="store_true", help="только ожидающие индексации")
+    g.add_argument("--all", action="store_true", help="включая неактивные редакции")
+    p.set_defaults(func=_kb_reindex)
     args = parser.parse_args()
 
     async def run() -> int:

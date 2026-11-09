@@ -24,7 +24,7 @@
 - Python 3.12, FastAPI, Pydantic v2, SQLAlchemy 2 (async) + Alembic
 - PostgreSQL 16 + pgvector (векторы храним там же, отдельного Qdrant нет)
 - Redis 7 — кэш, очереди, rate limit
-- LlamaIndex — RAG; эмбеддинги BGE-M3, реранкер bge-reranker-v2-m3
+- RAG — свой тонкий конвейер в `app/rag/` (sentence-transformers на CPU: эмбеддинги BGE-M3, реранкер bge-reranker-v2-m3; поиск SQL-запросом в pgvector + полнотекст). LlamaIndex из п. 4.5 ТЗ не используем — решение команды от 09.11.2026, **ТЗ п. 4.5 нужно поправить**
 - LLM через OpenAI-совместимый API (смена модели = смена конфига, не кода):
   - dev: Ollama, `qwen3:4b-instruct-2507` Q4_K_M, контекст 8192
   - prod: vLLM, Qwen2.5-14B-Instruct AWQ
@@ -60,7 +60,7 @@ app/
   api/            # FastAPI роуты: health, telegram, widget (ws), staff, operator (+ws), admin
   core/           # config.py (Settings из .env), logging.py (JSON-логи)
   dialog/         # оркестратор, классификатор намерений, FSM-сценарии
-  rag/            # индексация, поиск, реранк, генерация, цитаты
+  rag/            # parsing (PDF/DOCX/HTML → пункты), models (эмбеддинги, реранкер), index (kb_chunks, поиск), pipeline (пороги, генерация, ссылки), factory
   llm/            # client.py: OpenAI-совместимый клиент + системный промпт
   integrations/   # base.py (Protocol + DTO), mock.py (синтетика), factory.py (выбор по *_BACKEND)
   channels/       # telegram (aiogram), widget
@@ -69,7 +69,7 @@ app/
   analytics/      # признак «решён», метрики, выгрузка CSV, очистка журналов
 migrations/       # Alembic (async env), первая миграция создаёт extension vector
 widget/           # JS-виджет
-eval/             # эталонный набор и скрипты оценки (RAGAS)
+eval/             # эталонный набор и оценка: run.py (прогон, LLM-судья на локальной модели), compare.py
 tests/            # pytest; маркер integration — нужны db и redis
 compose.yaml      # db (pgvector/pg16), redis, app, ollama (профиль llm)
 ```
@@ -106,7 +106,7 @@ compose.yaml      # db (pgvector/pg16), redis, app, ollama (профиль llm)
 - Resolution Rate ≥ 75 %, CSAT ≥ 4,2, доступность ≥ 99,5 % — на пилоте
 - «Решён» = нет перевода оператору + нет повтора того же интента за 24 ч + нет оценки 1–2
 
-Каждое изменение RAG-конвейера проверять прогоном `eval/` и сравнивать с прошлым результатом.
+Каждое изменение RAG-конвейера проверять прогоном `uv run python -m eval.run --compare <прошлый>` и сравнивать с прошлым результатом. Метрики считаем своим скриптом с LLM-судьёй на локальной модели, не RAGAS (тянет langchain и рассчитан на внешние API).
 
 ## Обязательные правила
 
@@ -149,6 +149,9 @@ uv run pytest -m integration                     # с db и redis
 uv run ruff check . && uv run ruff format .      # линтер/формат (CI проверяет оба)
 uv run alembic revision --autogenerate -m "..."  # миграция после правки моделей
 uv run python -m app.cli create-staff <login> --role operator|admin  # сотрудник панели
+uv run python -m app.cli kb-import <file> --title "..." --edition "..."  # документ в базу знаний
+uv run python -m app.cli kb-reindex [--pending|--all]                  # переиндексация
+uv run python -m eval.run [--dataset ...] [--compare eval/results/<прошлый>.json]  # оценка RAG
 ```
 
 На этой машине уже запущены чужие контейнеры (bookreader: порты 5433, 8080) — не трогать.

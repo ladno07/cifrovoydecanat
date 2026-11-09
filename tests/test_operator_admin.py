@@ -44,7 +44,7 @@ class Sink:
 def env(tmp_path):
     engine = create_async_engine(get_settings().database_url, poolclass=NullPool)
     sm = async_sessionmaker(engine, expire_on_commit=False)
-    settings = Settings(_env_file=None, kb_storage_dir=str(tmp_path / "kb"))
+    settings = Settings(_env_file=None, kb_storage_dir=str(tmp_path / "kb"), rag_enabled=False)
     c = build_container(settings, FakeAsyncRedis(), sessionmaker=sm, use_llm=False)
     sink = Sink()
     c.services.notifier.register(Channel.TELEGRAM, sink)

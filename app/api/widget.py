@@ -6,6 +6,8 @@
   клиент → {"type": "message", "text": "..."} | {"type": "button", "data": "intent:schedule"}
            | {"type": "ping"}
   сервер → {"type": "typing"}                          запрос принят, ответ готовится
+           {"type": "delta", "text": "..."}            часть ответа базы знаний (стриминг);
+                                                        следующий "message" заменяет черновик
            {"type": "message", "text", "buttons": [[{"text","data"}]], "links": [{"title","url"}]}
            {"type": "pong"} | {"type": "error", "detail"}
 Сообщения оператора и уведомления приходят тем же {"type": "message"}, в том числе
@@ -77,8 +79,12 @@ async def chat(ws: WebSocket) -> None:
             await ws.send_json({"type": "error", "detail": "Неизвестный тип сообщения"})
             return
         await ws.send_json({"type": "typing"})
+
+        async def on_delta(part: str) -> None:
+            await ws.send_json({"type": "delta", "text": part})
+
         replies = await c.orchestrator.handle(
-            Incoming(Channel.WIDGET, user_id, text=text, button=button)
+            Incoming(Channel.WIDGET, user_id, text=text, button=button), on_delta=on_delta
         )
         for out in replies:
             await ws.send_json(to_json(out))

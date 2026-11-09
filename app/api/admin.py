@@ -11,8 +11,9 @@ from sqlalchemy import select
 
 from app.analytics.metrics import Metrics, compute_metrics, export_dialogs_csv
 from app.api.deps import AdminDep, ContainerDep, SessionmakerDep
-from app.db.models import FaqEntry, IndexStatus, KbDocument
+from app.db.models import FaqEntry, IndexStatus, KbChunk, KbDocument
 from app.dialog.faq import DbFaq
+from app.dialog.services import KnowledgeBaseUnavailableError
 from app.rag.documents import DocumentError, DocumentStore, NewDocument
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -32,6 +33,9 @@ class DocumentOut(BaseModel):
     valid_to: date | None
     is_active: bool
     index_status: IndexStatus
+    index_error: str | None
+    indexed_at: datetime | None
+    chunk_count: int | None
     replaces_id: uuid.UUID | None
     uploaded_at: datetime
 
@@ -104,6 +108,81 @@ async def set_document_active(
     if doc is None:
         raise HTTPException(404, "Документ не найден")
     return DocumentOut.of(doc)
+
+
+@router.post("/kb/documents/{document_id}/reindex", status_code=202)
+async def reindex_document(
+    document_id: uuid.UUID,
+    c: ContainerDep,
+    sm: SessionmakerDep,
+    _: AdminDep,
+    background: BackgroundTasks,
+) -> DocumentOut:
+    """Переиндексировать документ (после ошибки или смены настроек разбиения)."""
+    async with sm() as s:
+        doc = await s.get(KbDocument, document_id)
+        if doc is None:
+            raise HTTPException(404, "Документ не найден")
+        doc.index_status = IndexStatus.PENDING
+        doc.index_error = None
+        await s.commit()
+    background.add_task(c.indexer.index, str(document_id))
+    return DocumentOut.of(doc)
+
+
+class ChunkOut(BaseModel):
+    ordinal: int
+    section_ref: str | None
+    text: str
+
+
+@router.get("/kb/documents/{document_id}/chunks")
+async def document_chunks(
+    document_id: uuid.UUID, sm: SessionmakerDep, _: AdminDep
+) -> list[ChunkOut]:
+    """Фрагменты документа — проверить, правильно ли распознаны пункты."""
+    async with sm() as s:
+        if await s.get(KbDocument, document_id) is None:
+            raise HTTPException(404, "Документ не найден")
+        rows = (
+            await s.scalars(
+                select(KbChunk).where(KbChunk.document_id == document_id).order_by(KbChunk.ordinal)
+            )
+        ).all()
+    return [ChunkOut.model_validate(r, from_attributes=True) for r in rows]
+
+
+class SearchHit(BaseModel):
+    document: str
+    edition: str
+    section: str | None
+    score: float
+    text: str
+
+
+@router.get("/kb/search")
+async def kb_search(
+    c: ContainerDep,
+    _: AdminDep,
+    q: Annotated[str, Query(min_length=3, max_length=1000)],
+) -> list[SearchHit]:
+    """Что найдёт база знаний по вопросу (без генерации ответа) — для отладки и наполнения."""
+    if c.rag is None:
+        raise HTTPException(503, "RAG выключен")
+    try:
+        ranked = await c.rag.kb.retrieve(q)
+    except KnowledgeBaseUnavailableError:
+        raise HTTPException(503, "База знаний недоступна") from None
+    return [
+        SearchHit(
+            document=s.cand.title,
+            edition=s.cand.edition,
+            section=s.cand.section_ref,
+            score=round(s.score, 3),
+            text=s.cand.text,
+        )
+        for s in ranked[:10]
+    ]
 
 
 # ---------- FAQ ----------

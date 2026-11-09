@@ -14,7 +14,12 @@ from app.dialog.intents import Classification, Intent, IntentClassifier
 from app.dialog.messages import Button, Incoming, Link, Outgoing
 from app.dialog.scenarios import ALL as SCENARIOS
 from app.dialog.scenarios import order_message
-from app.dialog.services import KnowledgeBaseUnavailableError, Recipient, Services
+from app.dialog.services import (
+    DeltaSink,
+    KnowledgeBaseUnavailableError,
+    Recipient,
+    Services,
+)
 from app.dialog.state import DialogState, RateLimiter, StateStore
 
 log = logging.getLogger(__name__)
@@ -52,7 +57,7 @@ class Orchestrator:
         self.fsm = FsmEngine(SCENARIOS)
         self._today = clock
 
-    async def handle(self, msg: Incoming) -> list[Outgoing]:
+    async def handle(self, msg: Incoming, on_delta: DeltaSink | None = None) -> list[Outgoing]:
         t0 = time.perf_counter()
         if not await self.limiter.allow(msg.channel, msg.user_id, int(time.time() * 1000)):
             return [Outgoing(texts.RATE_LIMITED)]
@@ -85,6 +90,7 @@ class Orchestrator:
             today=self._today(),
             text=msg.text,
             button=msg.button,
+            on_delta=on_delta,
         )
         replies, cls, sources = await self._route(ctx)
 
@@ -95,7 +101,9 @@ class Orchestrator:
                 MessageRole.BOT,
                 out.text,
                 intent=cls.intent.value if cls else state.scenario,
-                confidence=cls.confidence if cls else None,
+                confidence=ctx.confidence
+                if ctx.confidence is not None
+                else (cls.confidence if cls else None),
                 latency_ms=latency if i == 0 else None,
                 sources=sources if i == len(replies) - 1 else None,
             )
@@ -215,7 +223,7 @@ class Orchestrator:
                 {"faq_id": hit.item.id, "score": round(hit.score, 3)}
             ]
         try:
-            answer = await self.sv.kb.answer(ctx.text)
+            answer = await self.sv.kb.answer(ctx.text, on_delta=ctx.on_delta)
         except KnowledgeBaseUnavailableError:
             return [Outgoing(texts.KB_UNAVAILABLE, MAIN_MENU)], None
         if answer is None:
@@ -228,7 +236,8 @@ class Orchestrator:
                     [[Button("Связаться с сотрудником", "intent:operator")]],
                 )
             ], None
-        if answer.confidence < self.sv.confidence_threshold:
+        ctx.confidence = answer.confidence
+        if answer.confidence < self.sv.confidence_threshold or not answer.text:
             return await self._handoff(ctx, HandoffReason.LOW_CONFIDENCE), answer.sources
         st.failures = 0
         return [Outgoing(answer.text, RESOLVED_BUTTONS)], answer.sources

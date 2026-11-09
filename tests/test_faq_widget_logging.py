@@ -31,7 +31,7 @@ FAQ = [
 
 
 class DownKb:
-    async def answer(self, question: str):
+    async def answer(self, question: str, on_delta=None):
         raise KnowledgeBaseUnavailableError
 
 

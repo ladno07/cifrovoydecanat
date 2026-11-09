@@ -212,6 +212,9 @@ class KbDocument(Base):
     index_status: Mapped[IndexStatus] = mapped_column(
         _enum(IndexStatus), default=IndexStatus.PENDING
     )
+    index_error: Mapped[str | None] = mapped_column(String(500))  # причина статуса failed
+    indexed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    chunk_count: Mapped[int | None] = mapped_column(Integer)
     # Какую редакцию заменил этот документ
     replaces_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("kb_documents.id", ondelete="SET NULL")

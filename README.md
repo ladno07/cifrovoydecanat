@@ -7,7 +7,7 @@
 
 ## Стек
 
-Python 3.12 · FastAPI · PostgreSQL 16 + pgvector · Redis 7 · LlamaIndex · aiogram 3 ·
+Python 3.12 · FastAPI · PostgreSQL 16 + pgvector · Redis 7 · sentence-transformers (BGE-M3, bge-reranker-v2-m3, CPU) · aiogram 3 ·
 LLM через OpenAI-совместимый API (dev — Ollama, prod — vLLM) · Docker Compose.
 
 ## Быстрый старт (Windows, dev)
@@ -32,6 +32,15 @@ uv run python -m app.cli create-staff admin --name "Администратор" 
 ```
 
 Вход — `POST /staff/login`, дальше токен в заголовке `Authorization: Bearer …`.
+
+База знаний: документы загружаются через `POST /admin/kb/documents` или из терминала
+и индексируются автоматически. При первой индексации/вопросе скачиваются модели
+эмбеддингов и реранкера (~4,5 ГБ, ОЗУ ~5 ГБ). Без моделей — `RAG_ENABLED=false`.
+
+```bash
+uv run python -m app.cli kb-import eval/sample/polozhenie_kontrol.html --title "Положение о текущем контроле успеваемости и промежуточной аттестации обучающихся" --edition 2025
+uv run python -m eval.run --dataset eval/sample/dataset.jsonl   # оценка RAG, см. eval/README.md
+```
 
 Всё в контейнерах (Ollama — нативно на хосте или профилем `llm`):
 
