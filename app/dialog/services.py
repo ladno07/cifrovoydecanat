@@ -6,6 +6,7 @@
 import json
 import logging
 import secrets
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, time
 from typing import Protocol
@@ -251,16 +252,21 @@ class KnowledgeBaseUnavailableError(Exception):
     """LLM или индекс недоступны: работают сценарии, FAQ и оператор (ТЗ п. 4.2.3)."""
 
 
+# Часть ответа для стриминга в канал (виджет); итоговый текст всё равно придёт в Answer
+DeltaSink = Callable[[str], Awaitable[None]]
+
+
 class KnowledgeBase(Protocol):
-    async def answer(self, question: str) -> Answer | None:
-        """None — в базе нет ответа (отказ)."""
+    async def answer(self, question: str, on_delta: DeltaSink | None = None) -> Answer | None:
+        """None — в базе нет ответа (отказ). Answer с пустым текстом и низкой уверенностью —
+        ответ не генерировался, нужен оператор."""
         ...
 
 
 class EmptyKnowledgeBase:
     """Заглушка, пока нет RAG-конвейера: всегда отказ, вопрос уходит оператору."""
 
-    async def answer(self, question: str) -> Answer | None:
+    async def answer(self, question: str, on_delta: DeltaSink | None = None) -> Answer | None:
         return None
 
 

@@ -14,7 +14,7 @@ from app.dialog.repo import AccountInfo
 from app.dialog.state import DialogState
 
 if TYPE_CHECKING:
-    from app.dialog.services import Recipient, Services
+    from app.dialog.services import DeltaSink, Recipient, Services
 
 BACK = "nav:back"
 CANCEL = "nav:cancel"
@@ -29,6 +29,10 @@ class Ctx:
     today: date
     text: str = ""
     button: str | None = None
+    # Стриминг ответа базы знаний в канал (виджет); None — канал ждёт целый ответ
+    on_delta: "DeltaSink | None" = None
+    # Уверенность ответа базы знаний — пишется в журнал вместо уверенности интента
+    confidence: float | None = None
 
     @property
     def answer(self) -> str:

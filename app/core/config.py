@@ -27,6 +27,14 @@ class Settings(BaseSettings):
     embedding_dim: int = 1024
     reranker_model: str = "BAAI/bge-reranker-v2-m3"
     confidence_threshold: float = Field(0.65, ge=0.0, le=1.0)
+    # false — база знаний всегда отказывает (вопросы уходят оператору), модели не грузятся
+    rag_enabled: bool = True
+    # Оценка реранкера ниже — релевантных фрагментов нет, отказ
+    rag_min_score: float = Field(0.3, ge=0.0, le=1.0)
+    rag_top_k: int = Field(4, ge=1, le=10)  # фрагментов в контексте LLM
+    rag_chunk_chars: int = Field(1500, ge=300, le=4000)
+    # Загрузить модели при старте (иначе — при первом вопросе, это 20–60 с)
+    rag_preload: bool = False
 
     rate_limit_per_minute: int = 20
 

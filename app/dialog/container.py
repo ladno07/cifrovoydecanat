@@ -26,6 +26,7 @@ from app.integrations.base import ErpClient, HelpdeskClient, ScheduleProvider
 from app.integrations.factory import get_erp, get_helpdesk, get_schedule
 from app.llm.client import get_llm
 from app.rag.documents import Indexer, PendingIndexer
+from app.rag.factory import Rag, build_rag
 
 
 @dataclass
@@ -36,8 +37,10 @@ class Container:
     redis: Redis
     # None — запуск без БД (юнит-тесты): панель оператора и админка недоступны
     sessionmaker: async_sessionmaker[AsyncSession] | None = None
-    # Индексация документов БЗ; реализацию даст RAG-конвейер
+    # Индексация документов БЗ
     indexer: Indexer = field(default_factory=PendingIndexer)
+    # RAG-конвейер (None — без БД или RAG_ENABLED=false)
+    rag: Rag | None = None
 
 
 def build_container(
@@ -53,10 +56,15 @@ def build_container(
     kb: KnowledgeBase | None = None,
     faq: FaqProvider | None = None,
     use_llm: bool | None = None,
+    rag: Rag | None = None,
 ) -> Container:
     """Явные аргументы подменяют реализации по умолчанию (тесты, демо)."""
     if accounts is None or journal is None:
         assert sessionmaker is not None, "нужен sessionmaker или in-memory репозитории"
+    if rag is None and kb is None and sessionmaker is not None and settings.rag_enabled:
+        rag = build_rag(settings, sessionmaker, get_llm())
+    if kb is None and rag is not None:
+        kb = rag.kb
     services = Services(
         erp=erp or get_erp(),
         schedule=CachedScheduleProvider(
@@ -88,4 +96,12 @@ def build_container(
         RateLimiter(redis, settings.rate_limit_per_minute),
         IntentClassifier(get_llm() if llm_on else None),
     )
-    return Container(services, orchestrator, settings, redis, sessionmaker)
+    return Container(
+        services,
+        orchestrator,
+        settings,
+        redis,
+        sessionmaker,
+        indexer=rag.indexer if rag is not None else PendingIndexer(),
+        rag=rag,
+    )

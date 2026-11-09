@@ -26,7 +26,7 @@ class FakeKb:
         self.answer_value: Answer | None = None
         self.down = False
 
-    async def answer(self, question: str) -> Answer | None:
+    async def answer(self, question: str, on_delta=None) -> Answer | None:
         if self.down:
             raise KnowledgeBaseUnavailableError
         return self.answer_value
@@ -362,6 +362,18 @@ async def test_unlink(env: Env) -> None:
         ("спасибо, всё понятно", Intent.THANKS),
         ("как оформить академический отпуск", Intent.QUESTION),
         ("/schedule@dekanat_bot", Intent.SCHEDULE),
+        ("когда экзамен по матанализу", Intent.SCHEDULE),
+        ("где будет пересдача завтра", Intent.SCHEDULE),
+        ("справка", Intent.CERTIFICATE),
+        ("нужна справка в военкомат", Intent.CERTIFICATE),
+        # Тема сценария, но вопрос о правилах — в базу знаний
+        ("Сколько раз можно пересдавать экзамен?", Intent.QUESTION),
+        ("Кто принимает вторую пересдачу?", Intent.QUESTION),
+        ("Я заболел и пропустил экзамен, что делать?", Intent.QUESTION),
+        ("Можно ли пересдать экзамен, чтобы повысить оценку?", Intent.QUESTION),
+        ("Что будет, если не сдать зачёт вовремя?", Intent.QUESTION),
+        ("Сколько делается справка в военкомат?", Intent.QUESTION),
+        ("в какой срок нужно закрыть пересдачи", Intent.QUESTION),
     ],
 )
 async def test_rules(text: str, intent: Intent) -> None:
