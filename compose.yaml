@@ -40,6 +40,7 @@ services:
       REDIS_URL: redis://redis:6379/0
       LLM_BASE_URL: ${LLM_BASE_URL_DOCKER:-http://host.docker.internal:11434/v1}
     ports: ["8000:8000"]
+    volumes: [kbfiles:/srv/data/kb]  # загруженные документы базы знаний
     depends_on:
       db: {condition: service_healthy}
       redis: {condition: service_healthy}
@@ -65,4 +66,5 @@ services:
 
 volumes:
   pgdata:
+  kbfiles:
   ollama:

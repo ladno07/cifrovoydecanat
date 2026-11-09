@@ -2,7 +2,11 @@
 
 import asyncio
 import logging
+from datetime import UTC, datetime
 
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.analytics.resolution import evaluate_resolution, purge_old_dialogs
 from app.dialog.messages import Outgoing
 from app.dialog.scenarios import KIND_TITLES, order_message
 from app.dialog.services import Services
@@ -67,4 +71,25 @@ async def run_periodic(sv: Services, interval_s: float) -> None:
             raise
         except Exception:
             log.exception("background worker iteration failed")
+        await asyncio.sleep(interval_s)
+
+
+async def run_maintenance(
+    sm: async_sessionmaker[AsyncSession],
+    interval_s: float,
+    retention_days: int,
+    window_h: int,
+) -> None:
+    """Признак «решён» (Ф-10) и удаление журналов старше срока хранения (ТЗ п. 4.8.1)."""
+    while True:
+        try:
+            now = datetime.now(UTC)
+            evaluated = await evaluate_resolution(sm, now, window_h)
+            purged = await purge_old_dialogs(sm, now, retention_days)
+            if evaluated or purged:
+                log.info("maintenance: evaluated %d dialogs, purged %d", evaluated, purged)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("maintenance iteration failed")
         await asyncio.sleep(interval_s)

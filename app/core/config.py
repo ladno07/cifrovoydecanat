@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -41,6 +41,25 @@ class Settings(BaseSettings):
     link_ttl_s: int = Field(600, le=600)  # одноразовая ссылка ≤ 10 мин
     lk_base_url: str = "https://lk.example.edu"  # личный кабинет: ссылки на готовые справки
 
+    # Оператор (Ф-07, Ф-08): пока диалог у оператора, состояние живёт дольше обычного
+    handoff_ttl_s: int = 7 * 24 * 3600
+    staff_session_ttl_s: int = 8 * 3600  # сессия сотрудника в панели
+
+    # Веб-виджет: разрешённые Origin через запятую; пусто — любые (только dev)
+    widget_allowed_origins: str = ""
+
+    # База знаний и FAQ (Ф-09)
+    faq_min_score: float = Field(0.6, ge=0.0, le=1.0)  # порог совпадения вопроса с FAQ
+    kb_storage_dir: str = "data/kb"
+    kb_max_upload_mb: int = 20
+
+    # Журналы и аналитика (Ф-10)
+    log_retention_days: int = 365  # 12 месяцев (ТЗ п. 4.8.1)
+    resolution_window_h: int = 24  # окно повтора интента для признака «решён»
+    maintenance_interval_s: float = 3600.0  # расчёт «решён» и очистка старых журналов
+    # Соль для псевдонимов в обезличенной выгрузке; в prod обязательна своя
+    analytics_salt: SecretStr = SecretStr("dev-only-salt")
+
     erp_backend: Literal["mock", "real"] = "mock"
     schedule_backend: Literal["mock", "real"] = "mock"
     helpdesk_backend: Literal["mock", "real"] = "mock"
@@ -48,6 +67,16 @@ class Settings(BaseSettings):
     telegram_bot_token: SecretStr | None = None
     telegram_webhook_secret: SecretStr | None = None
     public_base_url: str = "http://localhost:8000"
+
+    @model_validator(mode="after")
+    def _prod_secrets(self) -> "Settings":
+        if self.app_env == "prod" and self.analytics_salt.get_secret_value() == "dev-only-salt":
+            raise ValueError("ANALYTICS_SALT must be set in prod")
+        return self
+
+    @property
+    def widget_origins(self) -> set[str]:
+        return {o.strip() for o in self.widget_allowed_origins.split(",") if o.strip()}
 
     @property
     def telegram_enabled(self) -> bool:

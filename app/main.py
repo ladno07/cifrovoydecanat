@@ -8,13 +8,14 @@ from fastapi import FastAPI
 from redis.asyncio import Redis
 
 from app import __version__
-from app.api import auth, health, telegram
+from app.api import admin, auth, health, operator, staff, telegram, widget
+from app.channels.widget.sender import WidgetSender
 from app.core.config import get_settings
 from app.core.logging import setup_logging
 from app.db.models import Channel
 from app.db.session import get_engine, get_sessionmaker
 from app.dialog.container import build_container
-from app.dialog.workers import run_periodic
+from app.dialog.workers import run_maintenance, run_periodic
 
 log = logging.getLogger(__name__)
 
@@ -25,6 +26,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     redis = Redis.from_url(settings.redis_url)
     container = build_container(settings, redis, sessionmaker=get_sessionmaker())
     app.state.container = container
+    container.services.notifier.register(
+        Channel.WIDGET, WidgetSender(redis, container.services.events)
+    )
 
     if settings.telegram_enabled:
         from app.channels.telegram.bot import (
@@ -49,11 +53,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             log.exception("telegram setup failed")
         log.info("telegram bot enabled")
 
-    worker = asyncio.create_task(run_periodic(container.services, settings.worker_interval_s))
+    workers = [
+        asyncio.create_task(run_periodic(container.services, settings.worker_interval_s)),
+        asyncio.create_task(
+            run_maintenance(
+                get_sessionmaker(),
+                settings.maintenance_interval_s,
+                settings.log_retention_days,
+                settings.resolution_window_h,
+            )
+        ),
+    ]
     yield
-    worker.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await worker
+    for worker in workers:
+        worker.cancel()
+    for worker in workers:
+        with contextlib.suppress(asyncio.CancelledError):
+            await worker
     if settings.telegram_enabled:
         await app.state.tg_bot.session.close()
     await redis.aclose()
@@ -66,6 +82,10 @@ def create_app() -> FastAPI:
     app = FastAPI(title="Цифровой деканат", version=__version__, lifespan=lifespan)
     app.include_router(health.router)
     app.include_router(auth.router)
+    app.include_router(staff.router)
+    app.include_router(operator.router)
+    app.include_router(admin.router)
+    app.include_router(widget.router)
     if settings.telegram_enabled:
         app.include_router(telegram.router)
     return app

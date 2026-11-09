@@ -71,7 +71,9 @@ class Journal(Protocol):
 
     async def transcript(self, dialog_id: str) -> list[LoggedMessage]: ...
 
-    async def handoff(self, dialog_id: str, reason: HandoffReason, ticket_id: str) -> None: ...
+    async def handoff(self, dialog_id: str, reason: HandoffReason, ticket_id: str) -> str:
+        """Возвращает id передачи (обращения в панели оператора)."""
+        ...
 
     async def close_dialog(self, dialog_id: str) -> None: ...
 
@@ -145,10 +147,11 @@ class MemoryJournal:
     async def transcript(self, dialog_id: str) -> list[LoggedMessage]:
         return [LoggedMessage(m["role"], m["text"]) for m in self.dialogs[dialog_id].messages]
 
-    async def handoff(self, dialog_id: str, reason: HandoffReason, ticket_id: str) -> None:
+    async def handoff(self, dialog_id: str, reason: HandoffReason, ticket_id: str) -> str:
         d = self.dialogs[dialog_id]
         d.status = DialogStatus.HANDED_OFF
         d.handoffs.append((reason, ticket_id))
+        return f"{dialog_id}:{len(d.handoffs)}"
 
     async def close_dialog(self, dialog_id: str) -> None:
         self.dialogs[dialog_id].status = DialogStatus.CLOSED
@@ -268,14 +271,16 @@ class DbJournal:
             )
             return [LoggedMessage(role, text) for role, text in rows]
 
-    async def handoff(self, dialog_id: str, reason: HandoffReason, ticket_id: str) -> None:
+    async def handoff(self, dialog_id: str, reason: HandoffReason, ticket_id: str) -> str:
         async with self._sm() as s:
             did = uuid.UUID(dialog_id)
-            s.add(Handoff(dialog_id=did, reason=reason, external_ticket_id=ticket_id))
+            handoff = Handoff(dialog_id=did, reason=reason, external_ticket_id=ticket_id)
+            s.add(handoff)
             await s.execute(
                 update(Dialog).where(Dialog.id == did).values(status=DialogStatus.HANDED_OFF)
             )
             await s.commit()
+            return str(handoff.id)
 
     async def close_dialog(self, dialog_id: str) -> None:
         async with self._sm() as s:

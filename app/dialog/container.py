@@ -1,11 +1,13 @@
 """Сборка оркестратора и сервисов из настроек."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
+from app.dialog.events import EventBus
+from app.dialog.faq import DbFaq, FaqProvider, MemoryFaq
 from app.dialog.intents import IntentClassifier
 from app.dialog.orchestrator import Orchestrator
 from app.dialog.repo import AccountRepo, DbAccountRepo, DbJournal, Journal
@@ -23,12 +25,19 @@ from app.dialog.state import RateLimiter, StateStore
 from app.integrations.base import ErpClient, HelpdeskClient, ScheduleProvider
 from app.integrations.factory import get_erp, get_helpdesk, get_schedule
 from app.llm.client import get_llm
+from app.rag.documents import Indexer, PendingIndexer
 
 
 @dataclass
 class Container:
     services: Services
     orchestrator: Orchestrator
+    settings: Settings
+    redis: Redis
+    # None — запуск без БД (юнит-тесты): панель оператора и админка недоступны
+    sessionmaker: async_sessionmaker[AsyncSession] | None = None
+    # Индексация документов БЗ; реализацию даст RAG-конвейер
+    indexer: Indexer = field(default_factory=PendingIndexer)
 
 
 def build_container(
@@ -42,6 +51,7 @@ def build_container(
     schedule: ScheduleProvider | None = None,
     helpdesk: HelpdeskClient | None = None,
     kb: KnowledgeBase | None = None,
+    faq: FaqProvider | None = None,
     use_llm: bool | None = None,
 ) -> Container:
     """Явные аргументы подменяют реализации по умолчанию (тесты, демо)."""
@@ -60,6 +70,13 @@ def build_container(
         orders=OrderWatch(redis),
         links=LinkTokens(redis, settings.link_ttl_s),
         notifier=ChannelNotifier(),
+        events=EventBus(redis),
+        faq=faq
+        or (
+            DbFaq(sessionmaker, settings.faq_min_score)
+            if sessionmaker is not None
+            else MemoryFaq(min_score=settings.faq_min_score)
+        ),
         public_base_url=settings.public_base_url.rstrip("/"),
         lk_base_url=settings.lk_base_url.rstrip("/"),
         confidence_threshold=settings.confidence_threshold,
@@ -67,8 +84,8 @@ def build_container(
     llm_on = settings.intent_llm_enabled if use_llm is None else use_llm
     orchestrator = Orchestrator(
         services,
-        StateStore(redis, settings.dialog_ttl_s),
+        StateStore(redis, settings.dialog_ttl_s, settings.handoff_ttl_s),
         RateLimiter(redis, settings.rate_limit_per_minute),
         IntentClassifier(get_llm() if llm_on else None),
     )
-    return Container(services, orchestrator)
+    return Container(services, orchestrator, settings, redis, sessionmaker)

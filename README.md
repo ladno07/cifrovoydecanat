@@ -25,6 +25,14 @@ uv run uvicorn app.main:app --reload
 
 Проверка: http://localhost:8000/health/ready и документация API http://localhost:8000/docs.
 
+Сотрудник для панели оператора и админки (пароль спросит в терминале):
+
+```bash
+uv run python -m app.cli create-staff admin --name "Администратор" --role admin
+```
+
+Вход — `POST /staff/login`, дальше токен в заголовке `Authorization: Bearer …`.
+
 Всё в контейнерах (Ollama — нативно на хосте или профилем `llm`):
 
 ```bash
@@ -45,7 +53,7 @@ uv run alembic revision --autogenerate -m "..." # новая миграция п
 
 ```
 app/
-  api/            HTTP-роуты: health, webhook Telegram; дальше — виджет, оператор, админка
+  api/            HTTP/WebSocket: health, Telegram, виджет, оператор, админка, вход сотрудников
   core/           конфигурация, логирование
   db/             модели SQLAlchemy, сессии
   dialog/         оркестратор, намерения, FSM-сценарии
@@ -53,7 +61,8 @@ app/
   llm/            клиент LLM
   integrations/   1С, расписание, helpdesk: интерфейсы + моки
   channels/       Telegram, веб-виджет
-  analytics/      метрики и дашборд
+  operator/       очередь обращений, сотрудники и роли
+  analytics/      признак «решён», метрики, обезличенная выгрузка
 migrations/       Alembic
 eval/             эталонный набор и оценка RAG
 widget/           JS-виджет

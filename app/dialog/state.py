@@ -19,9 +19,11 @@ class DialogState(BaseModel):
 
 
 class StateStore:
-    def __init__(self, redis: Redis, ttl_s: int) -> None:
+    def __init__(self, redis: Redis, ttl_s: int, handoff_ttl_s: int | None = None) -> None:
         self._redis = redis
         self._ttl_s = ttl_s
+        # Пока диалог у оператора, ответ может прийти через часы — состояние не теряем
+        self._handoff_ttl_s = max(handoff_ttl_s or ttl_s, ttl_s)
 
     @staticmethod
     def _key(channel: Channel, user_id: str) -> str:
@@ -33,7 +35,8 @@ class StateStore:
         return DialogState.model_validate_json(raw) if raw else None
 
     async def save(self, channel: Channel, user_id: str, state: DialogState) -> None:
-        await self._redis.set(self._key(channel, user_id), state.model_dump_json(), ex=self._ttl_s)
+        ttl = self._handoff_ttl_s if state.handed_off else self._ttl_s
+        await self._redis.set(self._key(channel, user_id), state.model_dump_json(), ex=ttl)
 
     async def drop(self, channel: Channel, user_id: str) -> None:
         await self._redis.delete(self._key(channel, user_id))
