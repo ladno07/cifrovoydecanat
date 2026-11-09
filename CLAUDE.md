@@ -24,7 +24,7 @@
 - Python 3.12, FastAPI, Pydantic v2, SQLAlchemy 2 (async) + Alembic
 - PostgreSQL 16 + pgvector (векторы храним там же, отдельного Qdrant нет)
 - Redis 7 — кэш, очереди, rate limit
-- RAG — свой тонкий конвейер в `app/rag/` (sentence-transformers на CPU: эмбеддинги BGE-M3, реранкер bge-reranker-v2-m3; поиск SQL-запросом в pgvector + полнотекст). LlamaIndex из п. 4.5 ТЗ не используем — решение команды от 09.11.2026, **ТЗ п. 4.5 нужно поправить**
+- RAG — свой тонкий конвейер в `app/rag/` (sentence-transformers на CPU: эмбеддинги BGE-M3, реранкер bge-reranker-v2-m3; поиск SQL-запросом в pgvector + полнотекст). LlamaIndex не используем — решение команды от 09.11.2026, ТЗ п. 4.5 и 8.3 поправлены
 - LLM через OpenAI-совместимый API (смена модели = смена конфига, не кода):
   - dev: Ollama, `qwen3:4b-instruct-2507` Q4_K_M, контекст 8192
   - prod: vLLM, Qwen2.5-14B-Instruct AWQ
