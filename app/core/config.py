@@ -30,6 +30,17 @@ class Settings(BaseSettings):
 
     rate_limit_per_minute: int = 20
 
+    # Диалог
+    dialog_ttl_s: int = 1800  # неактивный диалог забывается через 30 мин
+    intent_llm_enabled: bool = True  # LLM для классификации, если правила не сработали
+    schedule_cache_ttl_s: int = Field(900, le=900)  # ≤ 15 мин (Ф-03)
+    worker_interval_s: float = 60.0  # повтор заявок к 1С и проверка статусов справок
+
+    # Привязка аккаунта (Ф-01): dev — заглушка входа на мок-профилях, oidc — SSO вуза
+    sso_backend: Literal["dev", "oidc"] = "dev"
+    link_ttl_s: int = Field(600, le=600)  # одноразовая ссылка ≤ 10 мин
+    lk_base_url: str = "https://lk.example.edu"  # личный кабинет: ссылки на готовые справки
+
     erp_backend: Literal["mock", "real"] = "mock"
     schedule_backend: Literal["mock", "real"] = "mock"
     helpdesk_backend: Literal["mock", "real"] = "mock"

@@ -22,10 +22,13 @@ class LlmClient:
         self.model = model
         self._client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=timeout_s)
 
-    async def complete(self, messages: list[dict[str, str]], temperature: float = 0.1) -> str:
+    async def complete(
+        self, messages: list[dict[str, str]], temperature: float = 0.1, system: str | None = None
+    ) -> str:
+        """`system` — служебный промпт (например, классификатор); по умолчанию SYSTEM_PROMPT."""
         resp = await self._client.chat.completions.create(
             model=self.model,
-            messages=[{"role": "system", "content": SYSTEM_PROMPT}, *messages],
+            messages=[{"role": "system", "content": system or SYSTEM_PROMPT}, *messages],
             temperature=temperature,
         )
         return resp.choices[0].message.content or ""
