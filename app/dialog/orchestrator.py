@@ -1,0 +1,269 @@
+"""Оркестратор диалога: канал → контекст → интент → сценарий / база знаний / оператор."""
+
+import logging
+import time
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import date
+
+from app.db.models import HandoffReason, MessageRole
+from app.dialog import texts
+from app.dialog.fsm import Ctx, FsmEngine, StepOutcome
+from app.dialog.intents import Classification, Intent, IntentClassifier
+from app.dialog.messages import Button, Incoming, Link, Outgoing
+from app.dialog.scenarios import ALL as SCENARIOS
+from app.dialog.scenarios import order_message
+from app.dialog.services import KnowledgeBaseUnavailableError, Recipient, Services
+from app.dialog.state import DialogState, RateLimiter, StateStore
+
+log = logging.getLogger(__name__)
+
+MAIN_MENU = [
+    [
+        Button("Заказать справку", "intent:certificate"),
+        Button("Статус справки", "intent:certificate_status"),
+    ],
+    [Button("Расписание", "intent:schedule")],
+    [Button("Связаться с сотрудником", "intent:operator")],
+]
+REFUSALS_BEFORE_HANDOFF = 2  # Ф-07: два отказа подряд → оператор
+# Интенты, которые прерывают активный сценарий, даже если пользователь набрал их текстом
+INTERRUPTING = {Intent.OPERATOR, Intent.CANCEL, Intent.MENU, Intent.GREETING}
+SCENARIO_INTENTS = {Intent.CERTIFICATE: "certificate", Intent.SCHEDULE: "schedule"}
+
+
+class Orchestrator:
+    def __init__(
+        self,
+        services: Services,
+        store: StateStore,
+        limiter: RateLimiter,
+        classifier: IntentClassifier,
+        clock: Callable[[], date] = date.today,
+    ) -> None:
+        self.sv = services
+        self.store = store
+        self.limiter = limiter
+        self.classifier = classifier
+        self.fsm = FsmEngine(SCENARIOS)
+        self._today = clock
+
+    async def handle(self, msg: Incoming) -> list[Outgoing]:
+        t0 = time.perf_counter()
+        if not await self.limiter.allow(msg.channel, msg.user_id, int(time.time() * 1000)):
+            return [Outgoing(texts.RATE_LIMITED)]
+
+        account = await self.sv.accounts.get_or_create(msg.channel, msg.user_id)
+        state = await self.store.load(msg.channel, msg.user_id) or DialogState()
+        if state.dialog_id is None:
+            state.dialog_id = await self.sv.journal.open_dialog(account.account_id)
+        await self.sv.journal.log(state.dialog_id, MessageRole.USER, msg.button or msg.text)
+
+        if state.handed_off:
+            # Диалог у оператора: сообщение уже в журнале, оператор видит его в панели
+            await self.store.save(msg.channel, msg.user_id, state)
+            return []
+
+        ctx = Ctx(
+            state=state,
+            account=account,
+            services=self.sv,
+            recipient=Recipient(msg.channel, msg.user_id),
+            today=self._today(),
+            text=msg.text,
+            button=msg.button,
+        )
+        replies, cls, sources = await self._route(ctx)
+
+        latency = int((time.perf_counter() - t0) * 1000)
+        for i, out in enumerate(replies):
+            await self.sv.journal.log(
+                state.dialog_id,
+                MessageRole.BOT,
+                out.text,
+                intent=cls.intent.value if cls else state.scenario,
+                confidence=cls.confidence if cls else None,
+                latency_ms=latency if i == 0 else None,
+                sources=sources if i == len(replies) - 1 else None,
+            )
+        if state.closed:
+            # Диалог завершён оценкой — следующее сообщение откроет новый
+            await self.store.drop(msg.channel, msg.user_id)
+        else:
+            await self.store.save(msg.channel, msg.user_id, state)
+        return replies
+
+    async def release(self, recipient: Recipient) -> None:
+        """Оператор закрыл обращение: бот снова отвечает и просит оценку (Ф-06)."""
+        state = await self.store.load(recipient.channel, recipient.user_id)
+        if state is None:
+            return
+        state.handed_off = False
+        state.failures = 0
+        account = await self.sv.accounts.get_or_create(recipient.channel, recipient.user_id)
+        ctx = Ctx(state, account, self.sv, recipient, self._today())
+        outcome = await self.fsm.start("csat", ctx)
+        await self.store.save(recipient.channel, recipient.user_id, state)
+        for out in outcome.replies:
+            await self.sv.notifier.send(recipient, out)
+
+    # ---------- маршрутизация ----------
+
+    async def _route(self, ctx: Ctx) -> tuple[list[Outgoing], Classification | None, list | None]:
+        st = ctx.state
+        if st.scenario and not self._is_interrupt(ctx):
+            outcome = await self.fsm.feed(ctx)
+            return await self._after_step(ctx, outcome), None, None
+        cls = await self.classifier.classify(ctx.text, ctx.button)
+        # Сценарий, распознанный LLM с низкой уверенностью, обрабатываем как вопрос
+        if cls.source == "llm" and cls.confidence < self.sv.confidence_threshold:
+            cls = Classification(Intent.QUESTION, cls.confidence, cls.source)
+        if st.scenario:
+            self.fsm.reset(st)
+        st.last_intent = cls.intent.value
+        replies, sources = await self._dispatch(ctx, cls)
+        return replies, cls, sources
+
+    def _is_interrupt(self, ctx: Ctx) -> bool:
+        if ctx.button:
+            return ctx.button.startswith("intent:")
+        if ctx.text.strip().startswith("/"):
+            return True
+        rule = self.classifier.classify_rules(ctx.text)
+        return rule is not None and rule.intent in INTERRUPTING
+
+    async def _dispatch(self, ctx: Ctx, cls: Classification) -> tuple[list[Outgoing], list | None]:
+        st, intent = ctx.state, cls.intent
+        if intent is not Intent.QUESTION:
+            st.failures = 0
+        match intent:
+            case Intent.GREETING:
+                return [Outgoing(texts.GREETING), self._menu()], None
+            case Intent.MENU:
+                return [self._menu()], None
+            case Intent.CANCEL:
+                return [Outgoing(texts.CANCELLED), self._menu()], None
+            case Intent.CERTIFICATE | Intent.SCHEDULE:
+                return await self.start_scenario(ctx, SCENARIO_INTENTS[intent]), None
+            case Intent.CERTIFICATE_STATUS:
+                return await self._certificate_status(ctx), None
+            case Intent.OPERATOR:
+                return await self._handoff(ctx, HandoffReason.USER_REQUEST), None
+            case Intent.LOGIN:
+                return await self._login(ctx), None
+            case Intent.UNLINK:
+                return await self._unlink(ctx), None
+            case Intent.THANKS:
+                return (await self.fsm.start("csat", ctx)).replies, None
+            case Intent.QUESTION:
+                return await self._question(ctx)
+        return [self._menu()], None
+
+    async def start_scenario(self, ctx: Ctx, name: str) -> list[Outgoing]:
+        sc = SCENARIOS[name]
+        if sc.personal and not ctx.account.authenticated:
+            return await self._login(ctx, prefix=texts.LOGIN_REQUIRED)
+        if sc.personal and not ctx.account.pdn_consent:
+            outcome = await self.fsm.start("consent", ctx)
+            ctx.state.data["resume"] = name
+            return outcome.replies
+        return (await self.fsm.start(name, ctx)).replies
+
+    async def _after_step(self, ctx: Ctx, outcome: StepOutcome) -> list[Outgoing]:
+        replies = list(outcome.replies)
+        if outcome.cancelled:
+            return [*replies, self._menu()]
+        if outcome.finished:
+            ctx.state.failures = 0
+            if outcome.scenario == "csat":
+                await self.sv.journal.close_dialog(ctx.state.dialog_id)  # type: ignore[arg-type]
+                ctx.state.closed = True
+            if outcome.scenario == "consent" and outcome.then:
+                # Согласие только что сохранено — обновляем снимок аккаунта
+                ctx.account = replace(ctx.account, pdn_consent=True)
+            if outcome.then:
+                replies += await self.start_scenario(ctx, outcome.then)
+        return replies
+
+    # ---------- действия ----------
+
+    async def _question(self, ctx: Ctx) -> tuple[list[Outgoing], list | None]:
+        st = ctx.state
+        try:
+            answer = await self.sv.kb.answer(ctx.text)
+        except KnowledgeBaseUnavailableError:
+            return [Outgoing(texts.KB_UNAVAILABLE, MAIN_MENU)], None
+        if answer is None:
+            st.failures += 1
+            if st.failures >= REFUSALS_BEFORE_HANDOFF:
+                return await self._handoff(ctx, HandoffReason.REPEATED_FAILURE), None
+            return [
+                Outgoing(
+                    texts.NOT_FOUND,
+                    [[Button("Связаться с сотрудником", "intent:operator")]],
+                )
+            ], None
+        if answer.confidence < self.sv.confidence_threshold:
+            return await self._handoff(ctx, HandoffReason.LOW_CONFIDENCE), answer.sources
+        st.failures = 0
+        return [
+            Outgoing(
+                answer.text,
+                [
+                    [
+                        Button("Вопрос решён", "intent:thanks"),
+                        Button("Нужен сотрудник", "intent:operator"),
+                    ]
+                ],
+            )
+        ], answer.sources
+
+    async def _handoff(self, ctx: Ctx, reason: HandoffReason) -> list[Outgoing]:
+        st = ctx.state
+        assert st.dialog_id is not None
+        transcript = await self.sv.journal.transcript(st.dialog_id)
+        first_question = next((m.text for m in transcript if m.role is MessageRole.USER), "")
+        summary = f"[{reason.value}] {first_question[:200]}"
+        lines = "\n".join(f"{m.role.value}: {m.text}" for m in transcript)
+        try:
+            ticket = await self.sv.helpdesk.create_ticket(st.dialog_id, summary, lines)
+        except Exception:
+            log.exception("helpdesk ticket creation failed")
+            return [Outgoing(texts.HANDOFF_FAILED, MAIN_MENU)]
+        await self.sv.journal.handoff(st.dialog_id, reason, ticket)
+        st.handed_off = True
+        st.failures = 0
+        self.fsm.reset(st)
+        return [Outgoing(texts.HANDOFF.format(ticket=ticket))]
+
+    async def _certificate_status(self, ctx: Ctx) -> list[Outgoing]:
+        if not ctx.account.authenticated:
+            return await self._login(ctx, prefix=texts.LOGIN_REQUIRED)
+        ids = await self.sv.orders.account_orders(ctx.account.account_id)
+        orders = [o for i in reversed(ids) if (o := await self.sv.erp.get_certificate_order(i))]
+        if not orders:
+            return [
+                Outgoing(
+                    "Заказанных справок не найдено.",
+                    [[Button("Заказать справку", "intent:certificate")]],
+                )
+            ]
+        return [order_message(o, self.sv.lk_base_url) for o in orders]
+
+    async def _login(self, ctx: Ctx, prefix: str | None = None) -> list[Outgoing]:
+        token = await self.sv.links.issue(ctx.account.account_id, ctx.recipient)
+        url = f"{self.sv.public_base_url}/auth/link/{token}"
+        text = texts.LOGIN_LINK.format(minutes=self.sv.links.ttl_s // 60)
+        if prefix:
+            text = f"{prefix}\n\n{text}"
+        return [Outgoing(text, links=[Link("Войти через учётную запись вуза", url)])]
+
+    async def _unlink(self, ctx: Ctx) -> list[Outgoing]:
+        if not ctx.account.authenticated:
+            return [Outgoing(texts.NOT_LINKED)]
+        await self.sv.accounts.unlink(ctx.account.account_id)
+        return [Outgoing(texts.UNLINKED)]
+
+    @staticmethod
+    def _menu() -> Outgoing:
+        return Outgoing(texts.MENU, MAIN_MENU)
