@@ -57,7 +57,7 @@ Windows 11, Ryzen 7 7735H, RTX 3050 Laptop **4 ГБ VRAM**, 16 ГБ ОЗУ, ~70 
 ```
 app/
   main.py         # create_app(), lifespan, подключение роутов
-  api/            # FastAPI роуты: health, telegram webhook; дальше widget ws, operator, admin
+  api/            # FastAPI роуты: health, telegram, widget (ws), staff, operator (+ws), admin
   core/           # config.py (Settings из .env), logging.py (JSON-логи)
   dialog/         # оркестратор, классификатор намерений, FSM-сценарии
   rag/            # индексация, поиск, реранк, генерация, цитаты
@@ -65,7 +65,8 @@ app/
   integrations/   # base.py (Protocol + DTO), mock.py (синтетика), factory.py (выбор по *_BACKEND)
   channels/       # telegram (aiogram), widget
   db/             # models.py, session.py
-  analytics/      # метрики, дашборд, выгрузка CSV
+  operator/       # очередь обращений (desk.py), сотрудники и сессии (staff.py)
+  analytics/      # признак «решён», метрики, выгрузка CSV, очистка журналов
 migrations/       # Alembic (async env), первая миграция создаёт extension vector
 widget/           # JS-виджет
 eval/             # эталонный набор и скрипты оценки (RAGAS)
@@ -147,6 +148,7 @@ uv run pytest                                    # юнит-тесты
 uv run pytest -m integration                     # с db и redis
 uv run ruff check . && uv run ruff format .      # линтер/формат (CI проверяет оба)
 uv run alembic revision --autogenerate -m "..."  # миграция после правки моделей
+uv run python -m app.cli create-staff <login> --role operator|admin  # сотрудник панели
 ```
 
 На этой машине уже запущены чужие контейнеры (bookreader: порты 5433, 8080) — не трогать.

@@ -8,6 +8,7 @@ from datetime import date
 
 from app.db.models import HandoffReason, MessageRole
 from app.dialog import texts
+from app.dialog.events import OPERATOR_TOPIC
 from app.dialog.fsm import Ctx, FsmEngine, StepOutcome
 from app.dialog.intents import Classification, Intent, IntentClassifier
 from app.dialog.messages import Button, Incoming, Link, Outgoing
@@ -25,6 +26,9 @@ MAIN_MENU = [
     ],
     [Button("Расписание", "intent:schedule")],
     [Button("Связаться с сотрудником", "intent:operator")],
+]
+RESOLVED_BUTTONS = [
+    [Button("Вопрос решён", "intent:thanks"), Button("Нужен сотрудник", "intent:operator")]
 ]
 REFUSALS_BEFORE_HANDOFF = 2  # Ф-07: два отказа подряд → оператор
 # Интенты, которые прерывают активный сценарий, даже если пользователь набрал их текстом
@@ -62,6 +66,15 @@ class Orchestrator:
         if state.handed_off:
             # Диалог у оператора: сообщение уже в журнале, оператор видит его в панели
             await self.store.save(msg.channel, msg.user_id, state)
+            await self.sv.events.publish(
+                OPERATOR_TOPIC,
+                {
+                    "type": "message",
+                    "dialog_id": state.dialog_id,
+                    "role": MessageRole.USER.value,
+                    "text": msg.button or msg.text,
+                },
+            )
             return []
 
         ctx = Ctx(
@@ -93,11 +106,16 @@ class Orchestrator:
             await self.store.save(msg.channel, msg.user_id, state)
         return replies
 
-    async def release(self, recipient: Recipient) -> None:
+    async def release(self, recipient: Recipient, dialog_id: str | None = None) -> None:
         """Оператор закрыл обращение: бот снова отвечает и просит оценку (Ф-06)."""
         state = await self.store.load(recipient.channel, recipient.user_id)
         if state is None:
-            return
+            if dialog_id is None:
+                return
+            # Состояние истекло — оценку всё равно привязываем к диалогу с оператором
+            state = DialogState(dialog_id=dialog_id)
+        elif dialog_id is not None and state.dialog_id != dialog_id:
+            return  # пользователь уже в другом диалоге — не мешаем ему
         state.handed_off = False
         state.failures = 0
         account = await self.sv.accounts.get_or_create(recipient.channel, recipient.user_id)
@@ -189,6 +207,13 @@ class Orchestrator:
 
     async def _question(self, ctx: Ctx) -> tuple[list[Outgoing], list | None]:
         st = ctx.state
+        # FAQ раньше RAG: мгновенно, без LLM и работает при её недоступности
+        hit = await self.sv.faq.match(ctx.text)
+        if hit is not None:
+            st.failures = 0
+            return [Outgoing(hit.item.answer, RESOLVED_BUTTONS)], [
+                {"faq_id": hit.item.id, "score": round(hit.score, 3)}
+            ]
         try:
             answer = await self.sv.kb.answer(ctx.text)
         except KnowledgeBaseUnavailableError:
@@ -206,17 +231,7 @@ class Orchestrator:
         if answer.confidence < self.sv.confidence_threshold:
             return await self._handoff(ctx, HandoffReason.LOW_CONFIDENCE), answer.sources
         st.failures = 0
-        return [
-            Outgoing(
-                answer.text,
-                [
-                    [
-                        Button("Вопрос решён", "intent:thanks"),
-                        Button("Нужен сотрудник", "intent:operator"),
-                    ]
-                ],
-            )
-        ], answer.sources
+        return [Outgoing(answer.text, RESOLVED_BUTTONS)], answer.sources
 
     async def _handoff(self, ctx: Ctx, reason: HandoffReason) -> list[Outgoing]:
         st = ctx.state
@@ -230,7 +245,16 @@ class Orchestrator:
         except Exception:
             log.exception("helpdesk ticket creation failed")
             return [Outgoing(texts.HANDOFF_FAILED, MAIN_MENU)]
-        await self.sv.journal.handoff(st.dialog_id, reason, ticket)
+        handoff_id = await self.sv.journal.handoff(st.dialog_id, reason, ticket)
+        await self.sv.events.publish(
+            OPERATOR_TOPIC,
+            {
+                "type": "handoff.created",
+                "handoff_id": handoff_id,
+                "dialog_id": st.dialog_id,
+                "reason": reason.value,
+            },
+        )
         st.handed_off = True
         st.failures = 0
         self.fsm.reset(st)

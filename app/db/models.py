@@ -77,6 +77,17 @@ class HandoffStatus(enum.StrEnum):
     CLOSED = "closed"
 
 
+class StaffRole(enum.StrEnum):
+    OPERATOR = "operator"
+    ADMIN = "admin"
+
+
+class IndexStatus(enum.StrEnum):
+    PENDING = "pending"
+    INDEXED = "indexed"
+    FAILED = "failed"
+
+
 class Student(Base):
     __tablename__ = "students"
 
@@ -117,8 +128,11 @@ class Dialog(Base):
         ForeignKey("channel_accounts.id", ondelete="CASCADE"), index=True
     )
     status: Mapped[DialogStatus] = mapped_column(_enum(DialogStatus), default=DialogStatus.OPEN)
-    # Итог по определению Resolution Rate (ТЗ п. 8.3); вычисляется отложенно
+    # Итог по определению Resolution Rate (ТЗ п. 8.3); вычисляется через 24 ч после
+    # последней активности. NULL при заполненном evaluated_at — в диалоге не было запроса
+    # (только приветствие/меню), в Resolution Rate не учитывается.
     resolved: Mapped[bool | None]
+    evaluated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -176,7 +190,8 @@ class Handoff(Base):
     status: Mapped[HandoffStatus] = mapped_column(
         _enum(HandoffStatus), default=HandoffStatus.QUEUED, index=True
     )
-    operator_id: Mapped[str | None] = mapped_column(String(64))
+    operator_id: Mapped[str | None] = mapped_column(String(64))  # login сотрудника
+    taken_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     external_ticket_id: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -190,7 +205,17 @@ class KbDocument(Base):
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     title: Mapped[str] = mapped_column(String(512))
     edition: Mapped[str] = mapped_column(String(128))
-    source_uri: Mapped[str | None] = mapped_column(String(1024))
+    source_uri: Mapped[str | None] = mapped_column(String(1024))  # путь к файлу в хранилище
+    file_name: Mapped[str | None] = mapped_column(String(255))  # исходное имя файла
+    content_type: Mapped[str | None] = mapped_column(String(32))  # pdf | docx | html
+    sha256: Mapped[str | None] = mapped_column(String(64))
+    index_status: Mapped[IndexStatus] = mapped_column(
+        _enum(IndexStatus), default=IndexStatus.PENDING
+    )
+    # Какую редакцию заменил этот документ
+    replaces_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("kb_documents.id", ondelete="SET NULL")
+    )
     valid_from: Mapped[date | None]
     valid_to: Mapped[date | None]
     is_active: Mapped[bool] = mapped_column(default=True, index=True)
@@ -226,3 +251,36 @@ class KbChunk(Base):
     embedding: Mapped[list[float] | None] = mapped_column(Vector(EMBEDDING_DIM))
 
     document: Mapped[KbDocument] = relationship(back_populates="chunks")
+
+
+class FaqEntry(Base):
+    """Вопрос-ответ без LLM (Ф-09). Работает и когда LLM недоступна (ТЗ п. 4.2.3)."""
+
+    __tablename__ = "faq_entries"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    question: Mapped[str] = mapped_column(Text)
+    # Другие формулировки того же вопроса — для сопоставления
+    alt_questions: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    answer: Mapped[str] = mapped_column(Text)
+    is_active: Mapped[bool] = mapped_column(default=True, index=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class StaffUser(Base):
+    """Сотрудник: оператор панели (Ф-08) или администратор базы знаний (Ф-09).
+
+    Локальные учётки — до подключения SSO вуза; потом вход через SSO, роль остаётся здесь.
+    """
+
+    __tablename__ = "staff_users"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    login: Mapped[str] = mapped_column(String(64), unique=True)
+    display_name: Mapped[str] = mapped_column(String(255))
+    password_hash: Mapped[str] = mapped_column(String(255))
+    role: Mapped[StaffRole] = mapped_column(_enum(StaffRole))
+    is_active: Mapped[bool] = mapped_column(default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

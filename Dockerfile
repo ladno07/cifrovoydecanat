@@ -17,7 +17,7 @@ COPY alembic.ini ./
 COPY migrations ./migrations
 COPY app ./app
 
-RUN useradd --create-home --uid 10001 app
+RUN useradd --create-home --uid 10001 app && mkdir -p /srv/data/kb && chown -R app /srv/data
 USER app
 
 EXPOSE 8000

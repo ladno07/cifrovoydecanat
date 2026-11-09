@@ -13,6 +13,8 @@ from typing import Protocol
 from redis.asyncio import Redis
 
 from app.db.models import Channel
+from app.dialog.events import EventBus
+from app.dialog.faq import FaqProvider
 from app.dialog.messages import Outgoing
 from app.dialog.repo import AccountRepo, Journal
 from app.integrations.base import (
@@ -298,6 +300,8 @@ class Services:
     orders: OrderWatch
     links: LinkTokens
     notifier: ChannelNotifier
+    events: EventBus
+    faq: FaqProvider
     public_base_url: str
     lk_base_url: str
     confidence_threshold: float
