@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+
+# Окружение и секреты
+.env
+.env.*
+!.env.example
+
+# Данные и модели (не коммитим: ПДн, большие файлы)
+data/
+models/
+eval/results/
+*.gguf
+*.safetensors
+
+# Office lock-файлы и ОС
+~$*
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
