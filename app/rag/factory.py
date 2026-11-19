@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
 from app.db.models import EMBEDDING_DIM
+from app.rag.glossary import Glossary
 from app.rag.index import ChunkIndexer, ChunkSearch
 from app.rag.models import CrossEncoderReranker, Embedder, Reranker, SentenceTransformerEmbedder
 from app.rag.pipeline import ChatModel, RagKnowledgeBase
@@ -51,6 +52,11 @@ def build_rag(
         confidence_threshold=settings.confidence_threshold,
         min_score=settings.rag_min_score,
         top_k=settings.rag_top_k,
+        glossary=Glossary.load(settings.rag_glossary_path or None)
+        if settings.rag_glossary_enabled
+        else None,
+        agree_cos=settings.rag_agree_cos,
+        agree_boost=settings.rag_agree_boost,
     )
     indexer = ChunkIndexer(sessionmaker, embedder, settings.rag_chunk_chars)
     return Rag(kb, indexer, embedder, reranker)
