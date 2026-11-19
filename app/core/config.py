@@ -33,6 +33,13 @@ class Settings(BaseSettings):
     rag_min_score: float = Field(0.3, ge=0.0, le=1.0)
     rag_top_k: int = Field(4, ge=1, le=10)  # фрагментов в контексте LLM
     rag_chunk_chars: int = Field(1500, ge=300, le=4000)
+    # Глоссарий разговорных слов → термины регламентов (app/rag/glossary.txt или свой файл)
+    rag_glossary_enabled: bool = True
+    rag_glossary_path: str = ""
+    # Поиск и реранкер согласны (один и тот же лучший фрагмент, косинус ≥ RAG_AGREE_COS) —
+    # уверенность поднимается: s + (1 − s) · RAG_AGREE_BOOST. 0 — выключено
+    rag_agree_cos: float = Field(0.63, ge=0.0, le=1.0)
+    rag_agree_boost: float = Field(0.5, ge=0.0, le=1.0)
     # Загрузить модели при старте (иначе — при первом вопросе, это 20–60 с)
     rag_preload: bool = False
 

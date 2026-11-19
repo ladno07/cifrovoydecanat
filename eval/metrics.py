@@ -34,6 +34,8 @@ class ItemResult:
     supported: bool | None = None
     total_ms: int = 0
     first_token_ms: int | None = None
+    search_query: str = ""  # вопрос с терминами глоссария
+    agree: bool = False  # уверенность поднята согласием поиска и реранкера
     error: str | None = None
 
     @property

@@ -127,6 +127,8 @@ async def run(args: argparse.Namespace) -> int:
                 r.outcome = trace.outcome
                 r.total_ms = trace.total_ms
                 r.first_token_ms = trace.first_token_ms
+                r.search_query = trace.search_query
+                r.agree = trace.agree
                 if answer is not None:
                     r.confidence = round(answer.confidence, 4)
                     r.answer = answer.text
@@ -164,6 +166,9 @@ async def run(args: argparse.Namespace) -> int:
             "reranker_model": settings.reranker_model,
             "confidence_threshold": settings.confidence_threshold,
             "rag_min_score": settings.rag_min_score,
+            "rag_glossary": settings.rag_glossary_enabled,
+            "rag_agree_cos": settings.rag_agree_cos,
+            "rag_agree_boost": settings.rag_agree_boost,
             "rag_top_k": settings.rag_top_k,
             "rag_chunk_chars": settings.rag_chunk_chars,
             "prompt_sha": hashlib.sha256(RAG_SYSTEM_PROMPT.encode()).hexdigest()[:12],
