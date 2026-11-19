@@ -7,7 +7,7 @@
 
 ## Стек
 
-Python 3.12 · FastAPI · PostgreSQL 16 + pgvector · Redis 7 · LlamaIndex · aiogram 3 ·
+Python 3.12 · FastAPI · PostgreSQL 16 + pgvector · Redis 7 · sentence-transformers (BGE-M3, bge-reranker-v2-m3, CPU) · aiogram 3 ·
 LLM через OpenAI-совместимый API (dev — Ollama, prod — vLLM) · Docker Compose.
 
 ## Быстрый старт (Windows, dev)
@@ -24,6 +24,23 @@ uv run uvicorn app.main:app --reload
 ```
 
 Проверка: http://localhost:8000/health/ready и документация API http://localhost:8000/docs.
+
+Сотрудник для панели оператора и админки (пароль спросит в терминале):
+
+```bash
+uv run python -m app.cli create-staff admin --name "Администратор" --role admin
+```
+
+Вход — `POST /staff/login`, дальше токен в заголовке `Authorization: Bearer …`.
+
+База знаний: документы загружаются через `POST /admin/kb/documents` или из терминала
+и индексируются автоматически. При первой индексации/вопросе скачиваются модели
+эмбеддингов и реранкера (~4,5 ГБ, ОЗУ ~5 ГБ). Без моделей — `RAG_ENABLED=false`.
+
+```bash
+uv run python -m app.cli kb-import eval/sample/polozhenie_kontrol.html --title "Положение о текущем контроле успеваемости и промежуточной аттестации обучающихся" --edition 2025
+uv run python -m eval.run --dataset eval/sample/dataset.jsonl   # оценка RAG, см. eval/README.md
+```
 
 Всё в контейнерах (Ollama — нативно на хосте или профилем `llm`):
 
@@ -45,7 +62,7 @@ uv run alembic revision --autogenerate -m "..." # новая миграция п
 
 ```
 app/
-  api/            HTTP-роуты: health, webhook Telegram; дальше — виджет, оператор, админка
+  api/            HTTP/WebSocket: health, Telegram, виджет, оператор, админка, вход сотрудников
   core/           конфигурация, логирование
   db/             модели SQLAlchemy, сессии
   dialog/         оркестратор, намерения, FSM-сценарии
@@ -53,7 +70,8 @@ app/
   llm/            клиент LLM
   integrations/   1С, расписание, helpdesk: интерфейсы + моки
   channels/       Telegram, веб-виджет
-  analytics/      метрики и дашборд
+  operator/       очередь обращений, сотрудники и роли
+  analytics/      признак «решён», метрики, обезличенная выгрузка
 migrations/       Alembic
 eval/             эталонный набор и оценка RAG
 widget/           JS-виджет

@@ -3,6 +3,7 @@
 Правила (ТЗ п. 4.8.3): у LLM нет инструментов и доступа к 1С; ПДн в промпт — минимум.
 """
 
+from collections.abc import AsyncIterator
 from functools import lru_cache
 
 from openai import AsyncOpenAI
@@ -22,13 +23,30 @@ class LlmClient:
         self.model = model
         self._client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=timeout_s)
 
-    async def complete(self, messages: list[dict[str, str]], temperature: float = 0.1) -> str:
+    async def complete(
+        self, messages: list[dict[str, str]], temperature: float = 0.1, system: str | None = None
+    ) -> str:
+        """`system` — служебный промпт (например, классификатор); по умолчанию SYSTEM_PROMPT."""
         resp = await self._client.chat.completions.create(
             model=self.model,
-            messages=[{"role": "system", "content": SYSTEM_PROMPT}, *messages],
+            messages=[{"role": "system", "content": system or SYSTEM_PROMPT}, *messages],
             temperature=temperature,
         )
         return resp.choices[0].message.content or ""
+
+    async def stream(
+        self, messages: list[dict[str, str]], system: str | None = None, temperature: float = 0.1
+    ) -> AsyncIterator[str]:
+        """Ответ по частям (стриминг в виджет: первый токен ≤ 3 с)."""
+        resp = await self._client.chat.completions.create(
+            model=self.model,
+            messages=[{"role": "system", "content": system or SYSTEM_PROMPT}, *messages],
+            temperature=temperature,
+            stream=True,
+        )
+        async for event in resp:
+            if event.choices and event.choices[0].delta.content:
+                yield event.choices[0].delta.content
 
     async def is_ready(self) -> bool:
         """Сервер отвечает и нужная модель загружена."""
