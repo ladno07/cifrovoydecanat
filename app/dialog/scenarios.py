@@ -1,6 +1,7 @@
 """Сценарии: справка (Ф-02), расписание (Ф-03), согласие на ПДн, CSAT (Ф-06)."""
 
 import logging
+import re
 from datetime import date, timedelta
 
 from app.dialog import texts
@@ -135,6 +136,37 @@ PERIODS = {
     "exams": "Экзамены и зачёты",
     "retakes": "Пересдачи",
 }
+_PERIOD_WORDS = {
+    "retakes": re.compile(r"\bпересдач\w*\b"),
+    "exams": re.compile(r"\b(?:экзамен|зач[её]т)\w*\b"),
+    "today": re.compile(r"\bсегодня\b"),
+    "tomorrow": re.compile(r"\bзавтра\b"),
+    "week": re.compile(r"\bнедел\w*\b"),
+}
+_GROUP_CODE = re.compile(
+    r"(?<![\w-])(?:"
+    r"\d{2,4}[а-яёa-z][а-яёa-z0-9]*(?:\([а-яёa-z0-9]+\)[а-яёa-z0-9]*|[-–—][а-яёa-z0-9]+)*"
+    r"|[а-яёa-z]{2,}[-–—]\d{2,}[а-яёa-z0-9]*"
+    r")(?![\w(-])",
+    re.IGNORECASE,
+)
+
+
+def schedule_period(text: str) -> str | None:
+    value = text.strip().lower()
+    if value in PERIODS:
+        return value
+    matches = (period for period, pattern in _PERIOD_WORDS.items() if pattern.search(value))
+    return next(matches, None)
+
+
+def schedule_group(text: str) -> str | None:
+    match = _GROUP_CODE.search(text)
+    if match is None or len(match[0]) > 32:
+        return None
+    return match[0].translate(str.maketrans("–—", "--"))
+
+
 EXAM_KINDS = {LessonKind.EXAM, LessonKind.CREDIT}
 EXAM_HORIZON_DAYS = 60
 WEEKDAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
@@ -155,9 +187,14 @@ async def _period_prompt(ctx: Ctx) -> Outgoing:
 
 
 async def _period_handle(ctx: Ctx) -> Transition:
-    if ctx.answer not in PERIODS:
-        return Transition(error="Выберите период кнопкой.")
-    ctx.state.data["period"] = ctx.answer
+    period = schedule_period(ctx.answer)
+    if period is None:
+        return Transition(error="Выберите период или напишите, например, «завтра».")
+    ctx.state.data["period"] = period
+    if group := ctx.state.data.get("requested_group"):
+        return Transition(finish=True, replies=[await _render_schedule(ctx, str(group))])
+    if ctx.state.data.get("change_group"):
+        return Transition(next="group")
     group = ctx.account.group_code or ctx.state.data.get("group")
     if not group:
         return Transition(next="group")
@@ -182,6 +219,8 @@ async def _group_handle(ctx: Ctx) -> Transition:
 
 async def _render_schedule(ctx: Ctx, group: str) -> Outgoing:
     period = str(ctx.state.data["period"])
+    ctx.state.last_schedule_period = period
+    buttons = [] if ctx.state.data.get("requested_group") else DONE_BUTTONS
     today = ctx.today
     if period == "today":
         start, end = today, today
@@ -194,15 +233,17 @@ async def _render_schedule(ctx: Ctx, group: str) -> Outgoing:
     try:
         lessons = await ctx.services.schedule.get_group_schedule(group, start, end)
     except IntegrationUnavailableError:
-        return Outgoing("Система расписания сейчас недоступна, попробуйте позже.", DONE_BUTTONS)
+        return Outgoing("Система расписания сейчас недоступна, попробуйте позже.", buttons)
     if period == "exams":
         lessons = [x for x in lessons if x.kind in EXAM_KINDS]
     elif period == "retakes":
         lessons = [x for x in lessons if x.kind is LessonKind.RETAKE]
     title = f"{PERIODS[period]} — группа {group}"
     if not lessons:
-        return Outgoing(f"{title}: занятий не найдено.", DONE_BUTTONS)
-    return Outgoing(f"{title}\n\n{format_lessons(lessons)}", DONE_BUTTONS)
+        return Outgoing(f"{title}: занятий не найдено.", buttons)
+    urls = dict.fromkeys(lesson.source_url for lesson in lessons if lesson.source_url)
+    links = [Link("Расписание на сайте ОГУ", url) for url in urls]
+    return Outgoing(f"{title}\n\n{format_lessons(lessons)}", buttons, links)
 
 
 def format_lessons(lessons: list[Lesson]) -> str:
@@ -215,10 +256,15 @@ def format_lessons(lessons: list[Lesson]) -> str:
                 lines.append("")
             lines.append(f"{WEEKDAYS[les.day.weekday()]}, {les.day:%d.%m}")
             current = les.day
-        lines.append(
-            f"{les.start:%H:%M}–{les.end:%H:%M} {les.subject} ({KIND_SHORT[les.kind]}), "
-            f"ауд. {les.room}, {les.teacher}"
-        )
+        time_range = f"{les.start:%H:%M}"
+        if les.start != les.end:
+            time_range += f"–{les.end:%H:%M}"
+        details = [f"{time_range} {les.subject} ({KIND_SHORT[les.kind]})"]
+        if les.room:
+            details.append(f"ауд. {les.room}")
+        if les.teacher:
+            details.append(les.teacher)
+        lines.append(", ".join(details))
     return "\n".join(lines)
 
 

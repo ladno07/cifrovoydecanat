@@ -206,6 +206,8 @@ class KbDocument(Base):
     title: Mapped[str] = mapped_column(String(512))
     edition: Mapped[str] = mapped_column(String(128))
     source_uri: Mapped[str | None] = mapped_column(String(1024))  # путь к файлу в хранилище
+    source_url: Mapped[str | None] = mapped_column(String(1024))
+    source_path: Mapped[str | None] = mapped_column(String(1024))
     file_name: Mapped[str | None] = mapped_column(String(255))  # исходное имя файла
     content_type: Mapped[str | None] = mapped_column(String(32))  # pdf | docx | html
     sha256: Mapped[str | None] = mapped_column(String(64))

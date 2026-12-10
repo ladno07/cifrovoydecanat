@@ -106,7 +106,11 @@ class ChunkIndexer:
             ids = list(
                 (
                     await s.scalars(
-                        select(KbDocument.id).where(KbDocument.index_status == IndexStatus.PENDING)
+                        select(KbDocument.id).where(
+                            KbDocument.index_status == IndexStatus.PENDING,
+                            # The OSU import indexes and activates its staged editions itself.
+                            or_(KbDocument.is_active, KbDocument.source_url.is_(None)),
+                        )
                     )
                 ).all()
             )
@@ -143,6 +147,8 @@ class Candidate:
     section_ref: str | None
     text: str
     distance: float | None = None  # косинусное расстояние; None — найден полнотекстом
+    source_url: str | None = None
+    source_path: str | None = None
 
 
 _WORD = re.compile(r"[0-9a-zа-яё]{3,}", re.IGNORECASE)
@@ -191,6 +197,8 @@ class ChunkSearch:
             KbDocument.edition,
             KbChunk.section_ref,
             KbChunk.text,
+            KbDocument.source_url,
+            KbDocument.source_path,
         )
         dist = KbChunk.embedding.cosine_distance(query_vec).label("distance")
         async with self._sm() as s:
@@ -206,7 +214,10 @@ class ChunkSearch:
                     .limit(k_dense)
                 )
             ).all()
-            out = [Candidate(*row[:6], distance=float(row[6])) for row in dense]
+            out = [
+                Candidate(*row[:6], distance=float(row[8]), source_url=row[6], source_path=row[7])
+                for row in dense
+            ]
             fts = _fts_query(question)
             if fts and k_text > 0:
                 tsq = func.to_tsquery("russian", fts)
@@ -222,6 +233,10 @@ class ChunkSearch:
                     )
                 ).all()
                 seen = {c.chunk_id for c in out}
-                out += [Candidate(*row[:6]) for row in lexical if row[0] not in seen]
+                out += [
+                    Candidate(*row[:6], source_url=row[6], source_path=row[7])
+                    for row in lexical
+                    if row[0] not in seen
+                ]
             await s.commit()
         return out

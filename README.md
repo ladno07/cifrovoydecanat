@@ -8,7 +8,7 @@
 ## Стек
 
 Python 3.12 · FastAPI · PostgreSQL 16 + pgvector · Redis 7 · sentence-transformers (BGE-M3, bge-reranker-v2-m3, CPU) · aiogram 3 ·
-LLM через OpenAI-совместимый API (dev — Ollama, prod — vLLM) · Docker Compose.
+LLM через OpenAI-совместимый API (dev — Ollama, prod — vLLM) · VK Bots Long Poll · Docker Compose.
 
 ## Быстрый старт (Windows, dev)
 
@@ -49,6 +49,75 @@ docker compose up -d --build
 docker compose --profile llm up -d   # Ollama в контейнере с GPU
 ```
 
+## Бот ВК с документами и расписанием ОГУ
+
+1. В управлении сообществом ВК включите **Сообщения сообщества**. Откройте **Сообщения →
+   Настройки для бота → Возможности ботов**, выберите **Включены** и сохраните настройки.
+   Эта настройка нужна для кнопок. При ошибке ВК 912 приложение повторит отправку текстом.
+   В разделе **Работа с API**
+   создайте ключ доступа сообщества с правами на сообщения. На вкладке **Long Poll API**
+   включите Long Poll и тип события **Входящее сообщение** (`message_new`).
+   Бот отвечает в личных сообщениях сообщества. Для Long Poll достаточно исходящего
+   HTTPS-доступа с сервера до ВК. Callback API, домен и открытый входящий порт не нужны.
+2. Скопируйте `.env.example` в `.env` и настройте значения ниже. ID сообщества — число без знака.
+   Ключ храните в `.env`, этот файл исключён из Git.
+
+   ```dotenv
+   VK_GROUP_ID=123456789
+   VK_GROUP_TOKEN=ключ_доступа_сообщества
+   SCHEDULE_BACKEND=osu
+   RAG_ENABLED=true
+   DEKANAT_BIND_HOST=127.0.0.1
+   ```
+
+3. На Windows запустите Docker Desktop и Ollama. В корне проекта выполните:
+
+   ```powershell
+   ollama pull qwen3:4b-instruct-2507-q4_K_M
+   docker compose up -d --build --wait
+   docker compose exec app python -m app.cli kb-import-osu
+   docker compose logs -f app
+   ```
+
+   На Linux-сервере с NVIDIA можно использовать контейнер Ollama. В `.env` задайте
+   `LLM_BASE_URL_DOCKER=http://ollama:11434/v1` и выполните:
+
+   ```bash
+   docker compose --profile llm up -d --build --wait
+   docker compose exec ollama ollama pull qwen3:4b-instruct-2507-q4_K_M
+   docker compose exec app python -m app.cli kb-import-osu
+   ```
+
+   Если модель работает на отдельном сервере в контуре вуза, задайте его
+   OpenAI-совместимый адрес в `LLM_BASE_URL_DOCKER`, а имя модели в `LLM_MODEL`.
+   Держите один экземпляр backend на одно сообщество ВК.
+4. На [странице готовности](http://localhost:8000/health/ready) проверьте `db`, `redis` и
+   `llm`. В логах приложения появится `VK Long Poll подключён`. Напишите сообществу
+   «Какие документы нужны для материальной поддержки, если мои родители — пенсионеры?»
+   или напишите «Какое завтра расписание у группы 26БИ(б)ИСБА?». Если период или группа
+   пропущены, бот запросит недостающие данные.
+
+Обычный импорт загружает [положение о материальной поддержке](https://www.osu.ru/doc/2619)
+и опубликованные приложения, в том числе перечень категорий и бланк заявления.
+Поддерживаются HTML, PDF с текстовым слоем, DOCX и DOC. LibreOffice в контейнере
+преобразует DOC в DOCX с сохранением таблиц. При нативном запуске для этой команды
+установите LibreOffice и добавьте `soffice` в PATH.
+
+```bash
+docker compose exec app python -m app.cli kb-import-osu --social
+docker compose exec app python -m app.cli kb-import-osu https://www.osu.ru/doc/4745
+docker compose exec app python -m app.cli kb-import-osu --section https://www.osu.ru/doc/626
+docker compose exec app python -m app.cli kb-import-osu --student-docs
+```
+
+Варианты позволяют импортировать один документ, выбранный раздел или сразу учебный
+и социальный разделы (`--student-docs`). Бот ищет ответы в проиндексированных документах.
+Повторный запуск проверяет опубликованные версии, сохраняет новые
+редакции и пропускает уже проиндексированное содержимое. Ответ включает название документа,
+пункт или страницу при наличии, путь по сайту и URL. Расписание запрашивается из
+[формы ОГУ](https://www.osu.ru/pages/schedule/) по шифру группы и кэшируется в Redis
+на срок до 15 минут. 1С, helpdesk и вход студента по-прежнему используют тестовые интеграции.
+
 ## Разработка
 
 ```bash
@@ -69,7 +138,7 @@ app/
   rag/            индексация, поиск, реранк, генерация с цитатами
   llm/            клиент LLM
   integrations/   1С, расписание, helpdesk: интерфейсы + моки
-  channels/       Telegram, веб-виджет
+  channels/       Telegram, ВК, веб-виджет
   operator/       очередь обращений, сотрудники и роли
   analytics/      признак «решён», метрики, обезличенная выгрузка
 migrations/       Alembic
@@ -80,8 +149,9 @@ docs/             ТЗ, заявка
 
 ## Интеграции
 
-Пока вуз не дал доступы, 1С, расписание и helpdesk работают на моках с синтетическими данными
-(500 профилей студентов). Переключение — `ERP_BACKEND`, `SCHEDULE_BACKEND`, `HELPDESK_BACKEND` в `.env`.
+1С и helpdesk работают на моках с синтетическими данными (500 профилей студентов).
+Для расписания доступны мок и публичный сайт ОГУ. Настройки находятся в `.env`
+в переменных `ERP_BACKEND`, `SCHEDULE_BACKEND` и `HELPDESK_BACKEND`.
 
 ## Правила
 

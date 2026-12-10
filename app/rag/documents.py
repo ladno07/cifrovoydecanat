@@ -64,6 +64,8 @@ class NewDocument:
     valid_from: date | None = None
     valid_to: date | None = None
     replaces_id: uuid.UUID | None = None
+    source_url: str | None = None
+    source_path: str | None = None
 
 
 class DocumentStore:
@@ -71,7 +73,7 @@ class DocumentStore:
         self._sm = sessionmaker
         self._root = Path(root)
 
-    async def add(self, doc: NewDocument) -> KbDocument:
+    async def add(self, doc: NewDocument, *, activate: bool = True) -> KbDocument:
         """Сохранить новую редакцию. Предыдущая редакция (явно указанная или активная
         с тем же названием) деактивируется и исключается из поиска."""
         kind = detect_type(doc.file_name, doc.content[:2048])
@@ -99,19 +101,22 @@ class DocumentStore:
                             )
                         ).all()
                     )
-                for old in previous:
-                    old.is_active = False
+                if activate:
+                    for old in previous:
+                        old.is_active = False
                 row = KbDocument(
                     id=doc_id,
                     title=doc.title,
                     edition=doc.edition,
                     source_uri=str(path),
+                    source_url=doc.source_url,
+                    source_path=doc.source_path,
                     file_name=Path(doc.file_name).name[:255],
                     content_type=kind,
                     sha256=digest,
                     valid_from=doc.valid_from,
                     valid_to=doc.valid_to,
-                    is_active=True,
+                    is_active=activate,
                     index_status=IndexStatus.PENDING,
                     replaces_id=previous[0].id if previous else None,
                 )
@@ -121,6 +126,21 @@ class DocumentStore:
         except Exception:
             path.unlink(missing_ok=True)
             raise
+
+    async def find_import(self, doc: NewDocument) -> KbDocument | None:
+        digest = hashlib.sha256(doc.content).hexdigest()
+        async with self._sm() as s:
+            return await s.scalar(
+                select(KbDocument)
+                .where(
+                    KbDocument.source_url == doc.source_url,
+                    KbDocument.title == doc.title,
+                    KbDocument.edition == doc.edition,
+                    KbDocument.sha256 == digest,
+                )
+                .order_by(KbDocument.is_active.desc(), KbDocument.uploaded_at.desc())
+                .limit(1)
+            )
 
     async def list(self, active_only: bool = False) -> list[KbDocument]:
         q = select(KbDocument).order_by(KbDocument.title, KbDocument.uploaded_at.desc())

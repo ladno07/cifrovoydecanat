@@ -4,11 +4,13 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI
 from redis.asyncio import Redis
 
 from app import __version__
 from app.api import admin, auth, health, operator, staff, telegram, widget
+from app.channels.vk import VkBot
 from app.channels.widget.sender import WidgetSender
 from app.core.config import get_settings
 from app.core.logging import setup_logging
@@ -78,18 +80,34 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
         ),
     ]
+    vk_client = None
+    if settings.vk_enabled and settings.vk_group_token is not None:
+        vk_client = httpx.AsyncClient(timeout=15)
+        vk = VkBot(
+            vk_client,
+            settings.vk_group_token.get_secret_value(),
+            settings.vk_group_id,
+            redis,
+            container.orchestrator,
+        )
+        container.services.notifier.register(Channel.VK, vk)
+        workers.append(asyncio.create_task(vk.poll()))
     if container.rag is not None:
         workers.append(asyncio.create_task(_start_rag(container.rag, settings.rag_preload)))
-    yield
-    for worker in workers:
-        worker.cancel()
-    for worker in workers:
-        with contextlib.suppress(asyncio.CancelledError):
-            await worker
-    if settings.telegram_enabled:
-        await app.state.tg_bot.session.close()
-    await redis.aclose()
-    await get_engine().dispose()
+    try:
+        yield
+    finally:
+        for worker in workers:
+            worker.cancel()
+        for worker in workers:
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
+        if vk_client is not None:
+            await vk_client.aclose()
+        if settings.telegram_enabled:
+            await app.state.tg_bot.session.close()
+        await redis.aclose()
+        await get_engine().dispose()
 
 
 def create_app() -> FastAPI:
