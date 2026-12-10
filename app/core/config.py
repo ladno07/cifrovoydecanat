@@ -76,17 +76,21 @@ class Settings(BaseSettings):
     analytics_salt: SecretStr = SecretStr("dev-only-salt")
 
     erp_backend: Literal["mock", "real"] = "mock"
-    schedule_backend: Literal["mock", "real"] = "mock"
+    schedule_backend: Literal["mock", "real", "osu"] = "mock"
     helpdesk_backend: Literal["mock", "real"] = "mock"
 
     telegram_bot_token: SecretStr | None = None
     telegram_webhook_secret: SecretStr | None = None
+    vk_group_id: int = Field(default=0, ge=0)
+    vk_group_token: SecretStr | None = None
     public_base_url: str = "http://localhost:8000"
 
     @model_validator(mode="after")
     def _prod_secrets(self) -> "Settings":
         if self.app_env == "prod" and self.analytics_salt.get_secret_value() == "dev-only-salt":
             raise ValueError("ANALYTICS_SALT must be set in prod")
+        if bool(self.vk_group_id) != self.vk_enabled:
+            raise ValueError("VK_GROUP_ID и VK_GROUP_TOKEN нужно указать вместе")
         return self
 
     @property
@@ -96,6 +100,10 @@ class Settings(BaseSettings):
     @property
     def telegram_enabled(self) -> bool:
         return bool(self.telegram_bot_token and self.telegram_bot_token.get_secret_value())
+
+    @property
+    def vk_enabled(self) -> bool:
+        return bool(self.vk_group_token and self.vk_group_token.get_secret_value())
 
 
 @lru_cache

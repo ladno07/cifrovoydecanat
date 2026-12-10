@@ -255,6 +255,38 @@ async def test_schedule_uses_linked_group(env: Env) -> None:
     assert f"группа {profile.group_code}" in replies[0].text
 
 
+async def test_schedule_followup_asks_for_another_group_and_keeps_period(env: Env) -> None:
+    await env.login()
+    replies = await env.say("Какое завтра расписание у меня?")
+    assert "Завтра — группа" in replies[0].text
+
+    replies = await env.say("а другая группа?")
+    assert "номер группы" in replies[0].text
+    replies = await env.say("ИВТ-12")
+    assert "Завтра — группа ИВТ-12" in replies[0].text
+
+
+async def test_schedule_accepts_period_typed_without_button(env: Env) -> None:
+    await env.say("расписание")
+    replies = await env.say("Завтра")
+    assert "номер группы" in replies[0].text
+    replies = await env.say("ПИ-21")
+    assert "Завтра — группа ПИ-21" in replies[0].text
+
+
+@pytest.mark.parametrize("previous_message", [None, "/schedule", "спасибо"])
+async def test_schedule_uses_date_and_explicit_osu_group_from_one_message(
+    env: Env, previous_message: str | None
+) -> None:
+    await env.login()
+    if previous_message:
+        await env.say(previous_message)
+    [reply] = await env.say("Какое завтра расписание у группы 26БИ(б)ИСБА?")
+    assert "Завтра — группа 26БИ(б)ИСБА" in reply.text
+    assert not reply.buttons
+    assert env.schedule.calls == 1
+
+
 # ---------- база знаний и оператор (Ф-04, Ф-07) ----------
 
 

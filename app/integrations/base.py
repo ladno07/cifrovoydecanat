@@ -61,6 +61,7 @@ class Lesson:
     room: str
     teacher: str
     group_code: str
+    source_url: str | None = None
 
 
 class ErpClient(Protocol):

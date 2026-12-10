@@ -14,6 +14,8 @@ import getpass
 import sys
 from datetime import UTC, datetime
 
+from sqlalchemy import text
+
 from app.analytics.resolution import evaluate_resolution
 from app.core.config import get_settings
 from app.db.models import StaffRole
@@ -88,6 +90,71 @@ async def _kb_reindex(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _kb_import_osu(args: argparse.Namespace) -> int:
+    if not get_settings().rag_enabled:
+        print("Для импорта ОГУ установите RAG_ENABLED=true.", file=sys.stderr)
+        return 1
+    async with get_engine().begin() as connection:
+        locked = await connection.scalar(
+            text("SELECT pg_try_advisory_xact_lock(hashtext('dekanat:kb-import-osu'))")
+        )
+        if not locked:
+            print("Импорт ОГУ уже выполняется.", file=sys.stderr)
+            return 1
+        return await _import_osu_documents(args)
+
+
+async def _import_osu_documents(args: argparse.Namespace) -> int:
+    import httpx
+
+    from app.db.models import IndexStatus
+    from app.rag.documents import DocumentError, DocumentStore
+    from app.rag.osu import (
+        OSU_DOCUMENT,
+        OSU_SOCIAL_DOCUMENTS,
+        OSU_STUDENT_SECTIONS,
+        OsuDocuments,
+        PublishedLink,
+    )
+
+    settings = get_settings()
+    store = DocumentStore(get_sessionmaker(), settings.kb_storage_dir)
+    indexer = _rag().indexer
+    failed = False
+    async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
+        osu = OsuDocuments(client, settings.kb_max_upload_mb * 1024**2)
+        sections = [*args.section, *([OSU_SOCIAL_DOCUMENTS] if args.social else [])]
+        if args.student_docs:
+            sections.extend(OSU_STUDENT_SECTIONS)
+        entries = [PublishedLink(url) for url in args.urls or [OSU_DOCUMENT]]
+        for section in dict.fromkeys(sections):
+            try:
+                entries.extend(await osu.section_links(section))
+            except (DocumentError, httpx.HTTPError) as error:
+                print(f"Раздел {section}: {error}", file=sys.stderr)
+                failed = True
+        unique = {entry.url: entry for entry in entries}
+        for url, entry in unique.items():
+            try:
+                for doc in await osu.read(url, title=entry.title, path=entry.path):
+                    row = await store.find_import(doc) or await store.add(doc, activate=False)
+                    if row.index_status != IndexStatus.INDEXED:
+                        await indexer.index(str(row.id))
+                        row = await store.get(row.id)
+                    if row is None or row.index_status != IndexStatus.INDEXED:
+                        failed = True
+                        detail = row.index_error if row else "документ не найден"
+                        print(f"{doc.title}: {detail}", file=sys.stderr)
+                        continue
+                    if not row.is_active:
+                        await store.set_active(row.id, True)
+                    print(f"{doc.title} — {row.chunk_count} фрагментов — {doc.source_url}")
+            except (DocumentError, httpx.HTTPError) as error:
+                print(f"{url}: {error}", file=sys.stderr)
+                failed = True
+    return int(failed)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="app.cli")
     cmds = parser.add_subparsers(dest="cmd", required=True)
@@ -103,6 +170,14 @@ def main() -> int:
     p.add_argument("--title", help="название; по умолчанию — имя файла")
     p.add_argument("--edition", required=True, help="редакция, например «от 01.09.2025»")
     p.set_defaults(func=_kb_import)
+    p = cmds.add_parser("kb-import-osu", help="импортировать официальные документы ОГУ")
+    p.add_argument("urls", nargs="*", help="публичные страницы ОГУ /doc/номер")
+    p.add_argument("--social", action="store_true", help="найти положения в разделе /doc/378")
+    p.add_argument(
+        "--student-docs", action="store_true", help="импортировать учебный и социальный разделы"
+    )
+    p.add_argument("--section", action="append", default=[], help="найти документы в разделе ОГУ")
+    p.set_defaults(func=_kb_import_osu)
     p = cmds.add_parser("kb-reindex", help="переиндексировать документы базы знаний")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--pending", action="store_true", help="только ожидающие индексации")

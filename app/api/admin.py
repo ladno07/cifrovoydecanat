@@ -28,6 +28,8 @@ class DocumentOut(BaseModel):
     edition: str
     file_name: str | None
     content_type: str | None
+    source_url: str | None
+    source_path: str | None
     sha256: str | None
     valid_from: date | None
     valid_to: date | None

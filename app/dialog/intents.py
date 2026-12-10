@@ -88,6 +88,10 @@ _SCENARIO_CUES = {
         r"|^\W*справк\w*\W*$"
     ),
 }
+_FINANCIAL_SUPPORT = re.compile(
+    r"\b(?:стипенди\w*|матпомощ\w*|материальн\w+\s+(?:помощ\w*|поддерж\w*)"
+    r"|(?:социальн\w+|дополнительн\w+)\s+выплат\w*)"
+)
 
 
 class LlmLike(Protocol):
@@ -138,6 +142,8 @@ class IntentClassifier:
     @staticmethod
     def classify_rules(text: str) -> Classification | None:
         norm = text.strip().lower().replace("ё", "е")
+        if _FINANCIAL_SUPPORT.search(norm):
+            return Classification(Intent.QUESTION, 0.9, "rule")
         for intent, pattern in _RULES:
             if pattern.search(norm):
                 if (

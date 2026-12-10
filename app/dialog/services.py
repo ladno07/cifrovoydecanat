@@ -42,11 +42,12 @@ class CachedScheduleProvider:
         self._inner = inner
         self._redis = redis
         self._ttl_s = min(ttl_s, 900)
+        self._prefix = f"sched:{type(inner).__name__}"
 
     async def get_group_schedule(
         self, group_code: str, date_from: date, date_to: date
     ) -> list[Lesson]:
-        key = f"sched:{group_code}:{date_from.isoformat()}:{date_to.isoformat()}"
+        key = f"{self._prefix}:{group_code}:{date_from.isoformat()}:{date_to.isoformat()}"
         cached = await self._redis.get(key)
         if cached:
             return [_lesson_from_json(x) for x in json.loads(cached)]
@@ -66,6 +67,7 @@ def _lesson_to_json(les: Lesson) -> dict:
         "room": les.room,
         "teacher": les.teacher,
         "group_code": les.group_code,
+        "source_url": les.source_url,
     }
 
 
@@ -79,6 +81,7 @@ def _lesson_from_json(d: dict) -> Lesson:
         room=d["room"],
         teacher=d["teacher"],
         group_code=d["group_code"],
+        source_url=d.get("source_url"),
     )
 
 

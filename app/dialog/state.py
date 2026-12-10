@@ -15,6 +15,7 @@ class DialogState(BaseModel):
     failures: int = 0  # отказов подряд (Ф-07: 2 → оператор)
     handed_off: bool = False  # диалог у оператора — бот молчит
     last_intent: str | None = None
+    last_schedule_period: str | None = None
     closed: bool = False  # диалог завершён (после CSAT), состояние удаляется
 
 

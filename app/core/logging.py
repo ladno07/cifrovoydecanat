@@ -69,6 +69,9 @@ def setup_logging(level: str = "INFO", json_logs: bool = True) -> None:
     root = logging.getLogger()
     root.handlers[:] = [handler]
     root.setLevel(level.upper())
+    # Long Poll URLs contain short-lived keys. Keep the HTTP client's wire logs off.
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
     # У uvicorn свои обработчики без распространения в root: фильтр вешаем на логгеры
     for name in ("uvicorn", "uvicorn.access", "uvicorn.error"):
         logger = logging.getLogger(name)

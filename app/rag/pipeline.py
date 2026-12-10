@@ -169,7 +169,15 @@ def format_answer(raw: str, used: list[Scored]) -> Formatted | None:
 
     body = re.sub(r"[ \t]+([.,;:])", r"\1", _CITE.sub(sub, text)).strip()
     cited = [used[i - 1] for i in order]
-    lines = [f"[{n}] {_ref(s.cand)}" for n, s in enumerate(cited, start=1)]
+    lines = []
+    for n, item in enumerate(cited, start=1):
+        source = item.cand
+        line = f"[{n}] {_ref(source)}"
+        if source.source_path:
+            line += f"\n   {source.source_path}"
+        if source.source_url:
+            line += f"\n   {source.source_url}"
+        lines.append(line)
     return Formatted(f"{body}\n\nИсточники:\n" + "\n".join(lines), cited)
 
 
@@ -182,6 +190,8 @@ def sources_of(items: list[Scored]) -> list[dict]:
             "section": s.cand.section_ref,
             "chunk_id": str(s.cand.chunk_id),
             "score": round(s.score, 3),
+            **({"url": s.cand.source_url} if s.cand.source_url else {}),
+            **({"path": s.cand.source_path} if s.cand.source_path else {}),
         }
         for s in items
     ]

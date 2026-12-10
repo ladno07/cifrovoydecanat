@@ -1,6 +1,7 @@
 """Оркестратор диалога: канал → контекст → интент → сценарий / база знаний / оператор."""
 
 import logging
+import re
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -13,7 +14,7 @@ from app.dialog.fsm import Ctx, FsmEngine, StepOutcome
 from app.dialog.intents import Classification, Intent, IntentClassifier
 from app.dialog.messages import Button, Incoming, Link, Outgoing
 from app.dialog.scenarios import ALL as SCENARIOS
-from app.dialog.scenarios import order_message
+from app.dialog.scenarios import order_message, schedule_group, schedule_period
 from app.dialog.services import (
     DeltaSink,
     KnowledgeBaseUnavailableError,
@@ -38,7 +39,10 @@ RESOLVED_BUTTONS = [
 REFUSALS_BEFORE_HANDOFF = 2  # Ф-07: два отказа подряд → оператор
 # Интенты, которые прерывают активный сценарий, даже если пользователь набрал их текстом
 INTERRUPTING = {Intent.OPERATOR, Intent.CANCEL, Intent.MENU, Intent.GREETING}
-SCENARIO_INTENTS = {Intent.CERTIFICATE: "certificate", Intent.SCHEDULE: "schedule"}
+_CHANGE_SCHEDULE_GROUP = re.compile(
+    r"(?:а\s+)?(?:друг(?:ая\s+группа|ую\s+группу)|для\s+другой\s+группы)[.!?]*",
+    re.IGNORECASE,
+)
 
 
 class Orchestrator:
@@ -137,6 +141,19 @@ class Orchestrator:
 
     async def _route(self, ctx: Ctx) -> tuple[list[Outgoing], Classification | None, list | None]:
         st = ctx.state
+        if (
+            st.scenario
+            and not ctx.button
+            and schedule_group(ctx.text)
+            and (rule := self.classifier.classify_rules(ctx.text))
+            and rule.intent is Intent.SCHEDULE
+        ):
+            st.last_intent, st.failures = rule.intent.value, 0
+            return await self._start_schedule(ctx), rule, None
+        if not ctx.button and _CHANGE_SCHEDULE_GROUP.fullmatch(ctx.text.strip()):
+            cls = Classification(Intent.SCHEDULE, 1.0, "rule")
+            st.last_intent, st.failures = cls.intent.value, 0
+            return await self._start_schedule(ctx, change_group=True), cls, None
         if st.scenario and not self._is_interrupt(ctx):
             outcome = await self.fsm.feed(ctx)
             return await self._after_step(ctx, outcome), None, None
@@ -169,8 +186,10 @@ class Orchestrator:
                 return [self._menu()], None
             case Intent.CANCEL:
                 return [Outgoing(texts.CANCELLED), self._menu()], None
-            case Intent.CERTIFICATE | Intent.SCHEDULE:
-                return await self.start_scenario(ctx, SCENARIO_INTENTS[intent]), None
+            case Intent.SCHEDULE:
+                return await self._start_schedule(ctx), None
+            case Intent.CERTIFICATE:
+                return await self.start_scenario(ctx, "certificate"), None
             case Intent.CERTIFICATE_STATUS:
                 return await self._certificate_status(ctx), None
             case Intent.OPERATOR:
@@ -184,6 +203,21 @@ class Orchestrator:
             case Intent.QUESTION:
                 return await self._question(ctx)
         return [self._menu()], None
+
+    async def _start_schedule(self, ctx: Ctx, *, change_group: bool = False) -> list[Outgoing]:
+        period = schedule_period(ctx.text)
+        group = schedule_group(ctx.text) if not ctx.button else None
+        if change_group:
+            period = period or ctx.state.last_schedule_period
+        outcome = await self.fsm.start("schedule", ctx)
+        if group is not None:
+            ctx.state.data["requested_group"] = group
+        if change_group:
+            ctx.state.data["change_group"] = 1
+        if period is None:
+            return outcome.replies
+        outcome = await self.fsm.feed(replace(ctx, text=period, button=None))
+        return await self._after_step(ctx, outcome)
 
     async def start_scenario(self, ctx: Ctx, name: str) -> list[Outgoing]:
         sc = SCENARIOS[name]

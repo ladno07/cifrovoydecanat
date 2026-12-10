@@ -1,6 +1,7 @@
 """Сборка оркестратора и сервисов из настроек."""
 
 from dataclasses import dataclass, field
+from datetime import date
 
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -24,6 +25,7 @@ from app.dialog.services import (
 from app.dialog.state import RateLimiter, StateStore
 from app.integrations.base import ErpClient, HelpdeskClient, ScheduleProvider
 from app.integrations.factory import get_erp, get_helpdesk, get_schedule
+from app.integrations.osu_schedule import osu_today
 from app.llm.client import get_llm
 from app.rag.documents import Indexer, PendingIndexer
 from app.rag.factory import Rag, build_rag
@@ -95,6 +97,7 @@ def build_container(
         StateStore(redis, settings.dialog_ttl_s, settings.handoff_ttl_s),
         RateLimiter(redis, settings.rate_limit_per_minute),
         IntentClassifier(get_llm() if llm_on else None),
+        clock=osu_today if settings.schedule_backend == "osu" else date.today,
     )
     return Container(
         services,
