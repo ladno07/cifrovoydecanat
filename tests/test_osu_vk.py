@@ -11,7 +11,7 @@ from fakeredis.aioredis import FakeRedis
 from lxml import html
 
 from app.channels.vk import VkBot
-from app.channels.vk_diagnostics import recent_key, stream_key, watch_key
+from app.channels.vk_diagnostics import message_key, recent_key, stream_key, watch_key
 from app.db.models import Channel
 from app.dialog.diagnostics import report_stage
 from app.dialog.intents import Intent, IntentClassifier
@@ -245,10 +245,20 @@ async def test_vk_diagnostics_tracks_only_selected_request(selection: str) -> No
             )
         events = [event for _, event in await redis.xrange(stream_key("trace"))]
         recent = await redis.zrevrange(recent_key(25, "55"), 0, -1)
+        history = message_key(25, "55", 4)
+        saved = await redis.hgetall(history)
         if selection == "off":
             assert events == recent == []
+            assert not saved
         else:
             assert recent == ["4"]
+            assert saved == {
+                "incoming": "Вопрос",
+                "answer": "Ответ",
+                "status": "sent",
+                "error": "",
+            }
+            assert 0 < await redis.ttl(history) <= 24 * 60 * 60
             assert events[0]["detail"] == "VK user_id=55 message_id=4"
             assert [event["stage"] for event in events] == [
                 "received",

@@ -16,6 +16,22 @@ def recent_key(group: int, peer: str) -> str:
     return f"vk:diagnostics:{group}:{peer}:recent"
 
 
+def message_key(group: int, peer: str, message: int) -> str:
+    return f"vk:diagnostics:{group}:{peer}:message:{message}"
+
+
+async def store_message(redis: Redis, key: str | None, **fields: str) -> None:
+    if key is None:
+        return
+    try:
+        async with redis.pipeline(transaction=True) as batch:
+            batch.hset(key, mapping=fields)
+            batch.expire(key, RECENT_TTL)
+            await batch.execute()
+    except RedisError:
+        log.debug("VK: не удалось сохранить сообщение диагностики", exc_info=True)
+
+
 def watch_key(group: int, peer: str, message: str) -> str:
     return f"vk:diagnostics:{group}:{peer}:watch:{message}"
 

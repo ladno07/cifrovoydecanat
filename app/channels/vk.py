@@ -13,7 +13,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.channels.vk_diagnostics import observe
+from app.channels.vk_diagnostics import message_key, observe, store_message
 from app.db.models import Channel
 from app.dialog.diagnostics import report_stage, request_observer
 from app.dialog.messages import Incoming, Outgoing
@@ -173,13 +173,25 @@ class VkBot:
         incoming, message_id = parsed
         key = f"vk:reply:{self._group}:{incoming.user_id}:{message_id}"
         cached = await self._redis.get(key)
+        if cached in (b"[]", "[]"):
+            return
+        history = None
         observer = None
-        if cached is None and self._diagnostics_enabled:
-            observer = await observe(self._redis, self._group, incoming.user_id, message_id)
+        if self._diagnostics_enabled:
+            history = message_key(self._group, incoming.user_id, message_id)
+            await store_message(
+                self._redis,
+                history,
+                incoming=incoming.text or incoming.button or "",
+                status="processing",
+            )
+            if cached is None:
+                observer = await observe(self._redis, self._group, incoming.user_id, message_id)
         context = request_observer.set(observer)
         try:
-            await self._handle_request(incoming, key, cached)
+            await self._handle_request(incoming, key, cached, history)
         except Exception as error:
+            await store_message(self._redis, history, status="retry", error=type(error).__name__)
             await report_stage("error", type(error).__name__)
             raise
         else:
@@ -187,7 +199,9 @@ class VkBot:
         finally:
             request_observer.reset(context)
 
-    async def _handle_request(self, incoming: Incoming, key: str, cached: bytes | None) -> None:
+    async def _handle_request(
+        self, incoming: Incoming, key: str, cached: bytes | None, history: str | None
+    ) -> None:
         if cached is None:
             if incoming.text.strip() or incoming.button:
                 typing = asyncio.create_task(self._show_typing(incoming.user_id))
@@ -203,12 +217,22 @@ class VkBot:
             await self._redis.set(key, json.dumps(parts, ensure_ascii=False), ex=REPLY_TTL)
         else:
             parts = json.loads(cached)
+        await store_message(
+            self._redis,
+            history,
+            answer="\n\n".join(part["message"] for part in parts),
+            status="prepared",
+            error="",
+        )
+        status = "sent" if parts else "no_reply"
+        delivery_error = ""
         for index, part in enumerate(parts):
             await report_stage("sending", part["message"])
             try:
                 await self._send_part(incoming.user_id, _random_id(key, index), part)
             except VkError as error:
                 await report_stage("delivery_error", str(error.code))
+                status, delivery_error = "delivery_error", str(error.code)
                 if error.code == BOT_FEATURES_DISABLED:
                     log.warning("VK отклонил текстовый ответ; продолжаю опрос (код 912)")
                     break
@@ -218,6 +242,7 @@ class VkBot:
                 break
             else:
                 await report_stage("sent")
+        await store_message(self._redis, history, status=status, error=delivery_error)
         await self._redis.set(key, "[]", ex=REPLY_TTL)
 
     async def poll(self) -> None:
