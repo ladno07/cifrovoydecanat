@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from redis.asyncio import Redis
 from sqlalchemy import select
 
-from app.channels.vk_diagnostics import decode, recent_key, stream_key, watch_key
+from app.channels.vk_diagnostics import decode, message_key, recent_key, stream_key, watch_key
 from app.core.config import get_settings
 from app.db.models import Channel, ChannelAccount
 from app.db.session import get_sessionmaker
@@ -60,6 +60,35 @@ async def list_messages(args: argparse.Namespace) -> int:
     return 0
 
 
+def terminal_text(value: str) -> str:
+    return "".join(char for char in value if char.isprintable() or char in "\n\t")
+
+
+async def show_message(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    key = message_key(settings.vk_group_id, str(args.user_id), args.message_id)
+    async with Redis.from_url(settings.redis_url, decode_responses=True) as redis:
+        record = await redis.hgetall(key)
+    if not record:
+        print("Запись не найдена в журнале диагностики.", file=sys.stderr)
+        return 1
+    status = {
+        "processing": "обрабатывается",
+        "prepared": "ответ готовится к отправке",
+        "sent": "отправлено в ВК",
+        "no_reply": "завершено без ответа бота",
+        "retry": "ошибка, ожидается повтор",
+        "delivery_error": "ошибка отправки",
+    }.get(record.get("status", ""), "состояние неизвестно")
+    print(f"ВК user_id={args.user_id} message_id={args.message_id}")
+    print(f"\nСообщение пользователя\n{terminal_text(record.get('incoming') or '—')}")
+    print(f"\nОтвет бота\n{terminal_text(record.get('answer') or '—')}")
+    print(f"\nСтатус — {status}")
+    if error := record.get("error"):
+        print(f"Ошибка — {terminal_text(error)}")
+    return 0
+
+
 async def watch(args: argparse.Namespace) -> int:
     settings = get_settings()
     if not settings.vk_group_id:
@@ -93,11 +122,7 @@ async def watch(args: argparse.Namespace) -> int:
                         for event_id, event in events:
                             last = event_id
                             stage = decode(event["stage"])
-                            detail = "".join(
-                                char
-                                for char in decode(event["detail"])
-                                if char.isprintable() or char in "\n\t"
-                            )
+                            detail = terminal_text(decode(event["detail"]))
                             if stage == "delta":
                                 if not drafting:
                                     print("[фрагменты ответа]", flush=True)
@@ -153,6 +178,10 @@ def register_vk_commands(cmds) -> None:
     messages.add_argument("user_id", type=positive)
     messages.add_argument("--limit", type=positive, default=20)
     messages.set_defaults(func=run, vk_command=list_messages)
+    show = cmds.add_parser("vk-show", help="показать сохранённое сообщение и ответ бота")
+    show.add_argument("user_id", type=positive)
+    show.add_argument("message_id", type=positive)
+    show.set_defaults(func=run, vk_command=show_message)
     live = cmds.add_parser("vk-watch", help="показать обработку запроса ВК в реальном времени")
     live.add_argument("user_id", type=positive)
     live.add_argument(

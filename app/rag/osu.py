@@ -13,7 +13,6 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 import httpx
 from lxml import etree, html
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert
 
 from app.db.models import FaqEntry, KbChunk
 from app.rag.documents import DocumentError, NewDocument
@@ -53,6 +52,7 @@ MAX_REDIRECTS = 5
 DOWNLOAD_SUFFIXES = {".pdf", ".docx", ".doc"}
 log = logging.getLogger(__name__)
 ATTESTATION_FAQ_ID = uuid.UUID("bf1d66cf-f456-4882-a663-0f5f4a739bff")
+ATTESTATION_PROCEDURE_FAQ_ID = uuid.UUID("02bcbdce-020a-4b35-ae3c-f46ee1fc6f4a")
 
 
 async def sync_attestation_faq(sessionmaker, document_id: uuid.UUID) -> None:
@@ -61,38 +61,64 @@ async def sync_attestation_faq(sessionmaker, document_id: uuid.UUID) -> None:
             select(KbChunk.text).where(KbChunk.document_id == document_id)
         )
         text = " ".join(" ".join(sections).lower().split())
-        if (
-            "не более двух раз в сроки, определяемые университетом" not in text
-            or "в индивидуальных графиках ликвидации академической задолженности" not in text
-        ):
-            log.warning("Положение ОГУ изменилось. Проверьте ответ FAQ о пересдачах.")
-            if entry := await session.get(FaqEntry, ATTESTATION_FAQ_ID):
-                entry.is_active = False
-                await session.commit()
-            return
-        await session.execute(
-            insert(FaqEntry)
-            .values(
-                id=ATTESTATION_FAQ_ID,
-                question="Сколько раз можно пересдать академическую задолженность и в какой срок?",
-                alt_questions=[
+        has_schedule = "в индивидуальных графиках ликвидации академической задолженности" in text
+        rules = [
+            (
+                ATTESTATION_FAQ_ID,
+                "Сколько раз можно пересдать академическую задолженность и в какой срок?",
+                [
                     "Сколько я могу досдавать хвост?",
                     "Сколько раз можно пересдать хвост?",
                     "Сколько времени есть, чтобы закрыть хвост?",
                     "До какого срока нужно закрыть академическую задолженность?",
+                    "Число попыток чтобы сдать хвост",
+                    "Сколько попыток дают на пересдачу хвоста?",
+                    "Сколько раз можно сдать хвост?",
+                    "Сколько попыток на ликвидацию академической задолженности?",
+                    "Сколько пересдач можно сделать по одному предмету?",
                 ],
-                answer=(
-                    "По положению ОГУ академическую задолженность по дисциплине или практике "
-                    "можно пересдать не более двух раз. Вторую пересдачу принимает комиссия. "
-                    "Конкретные сроки указаны в вашем индивидуальном графике ликвидации "
-                    "академической задолженности. Его утверждает декан факультета "
-                    "или директор института.\n\n"
-                    "Источник — Положение о промежуточной аттестации студентов ОГУ\n"
-                    f"{OSU_ATTESTATION}"
-                ),
-            )
-            .on_conflict_do_nothing(index_elements=[FaqEntry.id])
-        )
+                "Академическую задолженность по дисциплине или практике можно пересдать "
+                "не более двух раз. Конкретные сроки указаны в индивидуальном графике "
+                "ликвидации академической задолженности.",
+                has_schedule and "не более двух раз в сроки, определяемые университетом" in text,
+            ),
+            (
+                ATTESTATION_PROCEDURE_FAQ_ID,
+                "Как ликвидировать академическую задолженность?",
+                [
+                    "Как сдать хвост?",
+                    "Как закрыть хвост по предмету?",
+                    "Как погасить академическую задолженность?",
+                    "Что делать, если остался хвост по предмету?",
+                    "Куда идти, чтобы получить аттестационный лист для пересдачи?",
+                    "Где посмотреть индивидуальный график закрытия хвостов?",
+                ],
+                "Посмотрите сроки пересдачи по нужной дисциплине в индивидуальном графике "
+                "ликвидации академической задолженности. За аттестационным листом обратитесь "
+                "в деканат факультета или учебную часть института. При отсутствии в вузе "
+                "копию графика направляют в личный кабинет обучающегося и на электронную почту.",
+                has_schedule
+                and "за получением аттестационного листа" in text
+                and "направляет электронную копию индивидуального графика" in text,
+            ),
+        ]
+        for faq_id, question, aliases, answer, supported in rules:
+            entry = await session.get(FaqEntry, faq_id)
+            if not supported:
+                if entry:
+                    entry.is_active = False
+                continue
+            if entry:
+                entry.alt_questions = list(dict.fromkeys([*(entry.alt_questions or []), *aliases]))
+            else:
+                session.add(
+                    FaqEntry(
+                        id=faq_id,
+                        question=question,
+                        alt_questions=aliases,
+                        answer=f"{answer}\n\nИсточник — п. 4.9 положения ОГУ\n{OSU_ATTESTATION}",
+                    )
+                )
         await session.commit()
 
 
