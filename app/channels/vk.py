@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import secrets
+from contextlib import suppress
 from urllib.parse import urlsplit
 
 import httpx
@@ -12,7 +13,9 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.channels.vk_diagnostics import observe
 from app.db.models import Channel
+from app.dialog.diagnostics import report_stage, request_observer
 from app.dialog.messages import Incoming, Outgoing
 from app.dialog.orchestrator import Orchestrator
 from app.dialog.services import Recipient
@@ -23,6 +26,8 @@ POLL_WAIT = 25
 MESSAGE_LIMIT = 4000
 REPLY_TTL = 2 * 24 * 60 * 60
 BOT_FEATURES_DISABLED = 912
+TYPING_DELAY = 0.6
+TYPING_INTERVAL = 4
 
 
 class VkError(RuntimeError):
@@ -112,12 +117,15 @@ class VkBot:
         group_id: int,
         redis: Redis,
         orchestrator: Orchestrator,
+        *,
+        diagnostics_enabled: bool = True,
     ) -> None:
         self._client = client
         self._token = token
         self._group = group_id
         self._redis = redis
         self._orchestrator = orchestrator
+        self._diagnostics_enabled = diagnostics_enabled
         self._cursor = f"vk:cursor:{group_id}"
 
     async def _api(self, method: str, **params) -> dict | int:
@@ -146,6 +154,16 @@ class VkBot:
                 "messages.send", peer_id=peer_id, random_id=random_id, message=part["message"]
             )
 
+    async def _show_typing(self, peer_id: str) -> None:
+        await asyncio.sleep(TYPING_DELAY)
+        while True:
+            try:
+                await self._api("messages.setActivity", peer_id=peer_id, type="typing")
+            except (VkError, httpx.HTTPError, ValueError, KeyError) as error:
+                log.debug("VK не показал статус набора: %s", type(error).__name__)
+                return
+            await asyncio.sleep(TYPING_INTERVAL)
+
     async def _handle(self, event: dict) -> None:
         if event.get("group_id", self._group) != self._group:
             return
@@ -155,9 +173,30 @@ class VkBot:
         incoming, message_id = parsed
         key = f"vk:reply:{self._group}:{incoming.user_id}:{message_id}"
         cached = await self._redis.get(key)
+        observer = None
+        if cached is None and self._diagnostics_enabled:
+            observer = await observe(self._redis, self._group, incoming.user_id, message_id)
+        context = request_observer.set(observer)
+        try:
+            await self._handle_request(incoming, key, cached)
+        except Exception as error:
+            await report_stage("error", type(error).__name__)
+            raise
+        else:
+            await report_stage("done")
+        finally:
+            request_observer.reset(context)
+
+    async def _handle_request(self, incoming: Incoming, key: str, cached: bytes | None) -> None:
         if cached is None:
             if incoming.text.strip() or incoming.button:
-                replies = await self._orchestrator.handle(incoming)
+                typing = asyncio.create_task(self._show_typing(incoming.user_id))
+                try:
+                    replies = await self._orchestrator.handle(incoming)
+                finally:
+                    typing.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await typing
             else:
                 replies = [Outgoing("Напишите вопрос текстом или нажмите кнопку.")]
             parts = [part for reply in replies for part in _render(reply)]
@@ -165,9 +204,11 @@ class VkBot:
         else:
             parts = json.loads(cached)
         for index, part in enumerate(parts):
+            await report_stage("sending", part["message"])
             try:
                 await self._send_part(incoming.user_id, _random_id(key, index), part)
             except VkError as error:
+                await report_stage("delivery_error", str(error.code))
                 if error.code == BOT_FEATURES_DISABLED:
                     log.warning("VK отклонил текстовый ответ; продолжаю опрос (код 912)")
                     break
@@ -175,6 +216,8 @@ class VkBot:
                     raise
                 log.info("VK: получатель запретил сообщения (код %d)", error.code)
                 break
+            else:
+                await report_stage("sent")
         await self._redis.set(key, "[]", ex=REPLY_TTL)
 
     async def poll(self) -> None:

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import uuid
 from datetime import date, time
@@ -10,7 +11,9 @@ from fakeredis.aioredis import FakeRedis
 from lxml import html
 
 from app.channels.vk import VkBot
+from app.channels.vk_diagnostics import recent_key, stream_key, watch_key
 from app.db.models import Channel
+from app.dialog.diagnostics import report_stage
 from app.dialog.intents import Intent, IntentClassifier
 from app.dialog.messages import Button, Incoming, Outgoing
 from app.integrations.base import LessonKind
@@ -167,9 +170,92 @@ async def test_vk_deduplicates_messages_and_retries_with_same_random_id(
     assert ("keyboard" in bodies[1]) is not keyboard_rejected
 
 
+@pytest.mark.parametrize("activity_fails", [False, True])
+async def test_vk_typing_finishes_before_the_reply(monkeypatch, activity_fails: bool) -> None:
+    monkeypatch.setattr("app.channels.vk.TYPING_DELAY", 0)
+    monkeypatch.setattr("app.channels.vk.TYPING_INTERVAL", 0.001)
+    ready = asyncio.Event()
+    methods = []
+
+    class Orchestrator:
+        async def handle(self, _incoming):
+            await asyncio.wait_for(ready.wait(), timeout=2)
+            return [Outgoing("Ответ")]
+
+    def request(req: httpx.Request) -> httpx.Response:
+        methods.append(req.url.path.rsplit("/", 1)[-1])
+        if methods[-1] == "messages.setActivity":
+            params = parse_qs(req.content.decode())
+            assert params["peer_id"] == ["55"]
+            assert params["type"] == ["typing"]
+            if activity_fails:
+                ready.set()
+                return httpx.Response(200, json={"error": {"error_code": 15}})
+            if len(methods) == 2:
+                ready.set()
+        return httpx.Response(200, json={"response": 1})
+
+    message = {"conversation_message_id": 1, "from_id": 55, "peer_id": 55, "text": "Вопрос"}
+    async with (
+        FakeRedis() as redis,
+        httpx.AsyncClient(transport=httpx.MockTransport(request)) as client,
+    ):
+        bot = VkBot(client, "test", 25, redis, Orchestrator())
+        await bot._handle({"type": "message_new", "object": {"message": message}})
+        await asyncio.sleep(0.01)
+
+    assert methods == ["messages.setActivity"] * (1 if activity_fails else 2) + ["messages.send"]
+
+
 def test_financial_support_document_question_uses_knowledge_base() -> None:
     result = IntentClassifier.classify_rules(
         "Какие справки нужны для материальной поддержки, если мои родители пенсионеры?"
     )
     assert result is not None
     assert result.intent is Intent.QUESTION
+
+
+@pytest.mark.parametrize("selection", ["next", "late", "off"])
+async def test_vk_diagnostics_tracks_only_selected_request(selection: str) -> None:
+    async with (
+        FakeRedis(decode_responses=True) as redis,
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"response": 1}))
+        ) as client,
+    ):
+
+        class Orchestrator:
+            async def handle(self, incoming):
+                if incoming.user_id == "55":
+                    if selection == "late":
+                        await redis.set(watch_key(25, "55", "4"), "trace")
+                    await report_stage("generating")
+                    await report_stage("delta", "Черновик")
+                return [Outgoing("Ответ")]
+
+        bot = VkBot(
+            client, "test", 25, redis, Orchestrator(), diagnostics_enabled=selection != "off"
+        )
+        if selection != "late":
+            await redis.set(watch_key(25, "55", "next"), "trace")
+        for peer, message_id in ((56, 4), (55, 4)):
+            message = {"peer_id": peer, "from_id": peer, "conversation_message_id": message_id}
+            await bot._handle(
+                {"type": "message_new", "object": {"message": message | {"text": "Вопрос"}}}
+            )
+        events = [event for _, event in await redis.xrange(stream_key("trace"))]
+        recent = await redis.zrevrange(recent_key(25, "55"), 0, -1)
+        if selection == "off":
+            assert events == recent == []
+        else:
+            assert recent == ["4"]
+            assert events[0]["detail"] == "VK user_id=55 message_id=4"
+            assert [event["stage"] for event in events] == [
+                "received",
+                "generating",
+                "delta",
+                "sending",
+                "sent",
+                "done",
+            ]
+            assert events[2]["detail"] == "Черновик"

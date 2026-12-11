@@ -290,6 +290,24 @@ async def test_schedule_uses_date_and_explicit_osu_group_from_one_message(
 # ---------- база знаний и оператор (Ф-04, Ф-07) ----------
 
 
+@pytest.mark.parametrize(
+    ("question", "source"),
+    [
+        ("Сколько я могу досдавать хвост?", "/doc/2433"),
+        ("Какие справки нужны для поступления в ВУЦ?", "/doc/5310"),
+        ("Как поступить в ОГУ?", "/doc/72"),
+    ],
+)
+async def test_university_questions_offer_source_before_handoff(
+    env: Env, question: str, source: str
+) -> None:
+    for _ in range(2):
+        [answer] = await env.say(question)
+        assert answer.links[0].url.endswith(source)
+        assert "intent:operator" in buttons(answer)
+    assert not env.helpdesk.tickets
+
+
 async def test_two_refusals_hand_off_and_bot_goes_silent(env: Env) -> None:
     replies = await env.say("сколько длится академический отпуск")
     assert "Не нашёл ответа" in replies[0].text

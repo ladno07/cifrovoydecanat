@@ -89,6 +89,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             settings.vk_group_id,
             redis,
             container.orchestrator,
+            diagnostics_enabled=settings.vk_diagnostics_enabled,
         )
         container.services.notifier.register(Channel.VK, vk)
         workers.append(asyncio.create_task(vk.poll()))

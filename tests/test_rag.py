@@ -22,6 +22,7 @@ from sqlalchemy.pool import NullPool
 from app.core.config import Settings, get_settings
 from app.db.models import EMBEDDING_DIM, Channel, HandoffReason, IndexStatus, KbChunk, KbDocument
 from app.dialog.container import build_container
+from app.dialog.diagnostics import request_observer
 from app.dialog.messages import Incoming
 from app.dialog.repo import MemoryAccountRepo, MemoryJournal
 from app.dialog.services import KnowledgeBaseUnavailableError
@@ -314,6 +315,30 @@ async def test_answer_with_citations_and_streaming() -> None:
     messages, system = llm.calls[0]
     assert system == RAG_SYSTEM_PROMPT
     assert "про справки" not in messages[0]["content"]
+
+
+async def test_diagnostics_streams_without_widget_callback() -> None:
+    llm = FakeLlm("Пересдать можно не более двух раз [1].")
+    kb = make_kb([cand(1, "пересдача не более двух раз")], [0.95], llm)
+    observed = []
+
+    async def record(stage: str, detail: str) -> None:
+        observed.append((stage, detail))
+
+    context = request_observer.set(record)
+    try:
+        answer = await kb.answer("Сколько раз можно пересдавать?")
+    finally:
+        request_observer.reset(context)
+    assert answer is not None
+    assert [stage for stage, _ in observed][:4] == [
+        "embedding",
+        "search",
+        "reranking",
+        "generating",
+    ]
+    assert "".join(detail for stage, detail in observed if stage == "delta") == llm.reply
+    assert observed[-1] == ("rag_result", "answered")
 
 
 class RecordingReranker(FixedReranker):

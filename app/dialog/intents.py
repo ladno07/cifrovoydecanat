@@ -92,6 +92,22 @@ _FINANCIAL_SUPPORT = re.compile(
     r"\b(?:стипенди\w*|матпомощ\w*|материальн\w+\s+(?:помощ\w*|поддерж\w*)"
     r"|(?:социальн\w+|дополнительн\w+)\s+выплат\w*)"
 )
+_INFORMATION_TOPICS = (
+    (re.compile(r"\b(?:вуц|военн\w+\s+учебн\w+\s+центр\w*)\b"), "vuc"),
+    (
+        re.compile(
+            r"\b(?:поступить|поступлен\w*|приемн\w+\s+комисси\w*|прием\s+документов"
+            r"|абитуриент\w*|вступительн\w*|егэ)\b"
+        ),
+        "admissions",
+    ),
+    (re.compile(r"\b(?:хвост\w*|досда\w*|академическ\w+\s+задолженност\w*)\b"), "attestation"),
+)
+
+
+def information_topic(text: str) -> str | None:
+    norm = text.lower().replace("ё", "е")
+    return next((topic for pattern, topic in _INFORMATION_TOPICS if pattern.search(norm)), None)
 
 
 class LlmLike(Protocol):
@@ -144,8 +160,15 @@ class IntentClassifier:
         norm = text.strip().lower().replace("ё", "е")
         if _FINANCIAL_SUPPORT.search(norm):
             return Classification(Intent.QUESTION, 0.9, "rule")
+        topic = information_topic(norm)
         for intent, pattern in _RULES:
             if pattern.search(norm):
+                if (
+                    topic
+                    and intent in _SCENARIO_CUES
+                    and (intent is Intent.CERTIFICATE or not _SCENARIO_CUES[intent].search(norm))
+                ):
+                    return Classification(Intent.QUESTION, 0.9, "rule")
                 if (
                     intent in _SCENARIO_CUES
                     and _REGULATION_CUES.search(norm)
@@ -154,6 +177,8 @@ class IntentClassifier:
                     # Тема сценария, но спрашивают о правилах — это вопрос в базу знаний
                     return Classification(Intent.QUESTION, 0.8, "rule")
                 return Classification(intent, 0.9, "rule")
+        if topic:
+            return Classification(Intent.QUESTION, 0.9, "rule")
         return None
 
     async def _classify_llm(self, text: str) -> Classification | None:

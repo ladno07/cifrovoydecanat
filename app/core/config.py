@@ -82,6 +82,7 @@ class Settings(BaseSettings):
     telegram_bot_token: SecretStr | None = None
     telegram_webhook_secret: SecretStr | None = None
     vk_group_id: int = Field(default=0, ge=0)
+    vk_diagnostics_enabled: bool = True
     vk_group_token: SecretStr | None = None
     public_base_url: str = "http://localhost:8000"
 

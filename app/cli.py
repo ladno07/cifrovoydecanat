@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from sqlalchemy import text
 
 from app.analytics.resolution import evaluate_resolution
+from app.channels.vk_diagnostics_cli import register_vk_commands
 from app.core.config import get_settings
 from app.db.models import StaffRole
 from app.db.session import get_engine, get_sessionmaker
@@ -110,11 +111,15 @@ async def _import_osu_documents(args: argparse.Namespace) -> int:
     from app.db.models import IndexStatus
     from app.rag.documents import DocumentError, DocumentStore
     from app.rag.osu import (
+        OSU_ATTESTATION,
         OSU_DOCUMENT,
         OSU_SOCIAL_DOCUMENTS,
         OSU_STUDENT_SECTIONS,
+        OSU_UNIVERSITY_SECTIONS,
+        OSU_VUC,
         OsuDocuments,
         PublishedLink,
+        sync_attestation_faq,
     )
 
     settings = get_settings()
@@ -126,7 +131,11 @@ async def _import_osu_documents(args: argparse.Namespace) -> int:
         sections = [*args.section, *([OSU_SOCIAL_DOCUMENTS] if args.social else [])]
         if args.student_docs:
             sections.extend(OSU_STUDENT_SECTIONS)
-        entries = [PublishedLink(url) for url in args.urls or [OSU_DOCUMENT]]
+        urls = list(args.urls or [OSU_DOCUMENT])
+        if args.university_docs:
+            urls = [OSU_ATTESTATION, OSU_VUC, *urls]
+            sections = [*OSU_UNIVERSITY_SECTIONS, *sections]
+        entries = [PublishedLink(url) for url in urls]
         for section in dict.fromkeys(sections):
             try:
                 entries.extend(await osu.section_links(section))
@@ -137,7 +146,12 @@ async def _import_osu_documents(args: argparse.Namespace) -> int:
         for url, entry in unique.items():
             try:
                 for doc in await osu.read(url, title=entry.title, path=entry.path):
-                    row = await store.find_import(doc) or await store.add(doc, activate=False)
+                    try:
+                        row = await store.find_import(doc) or await store.add(doc, activate=False)
+                    except DocumentError as error:
+                        print(f"{doc.source_url}: {error}", file=sys.stderr)
+                        failed = True
+                        continue
                     if row.index_status != IndexStatus.INDEXED:
                         await indexer.index(str(row.id))
                         row = await store.get(row.id)
@@ -148,6 +162,8 @@ async def _import_osu_documents(args: argparse.Namespace) -> int:
                         continue
                     if not row.is_active:
                         await store.set_active(row.id, True)
+                    if doc.source_url == OSU_ATTESTATION:
+                        await sync_attestation_faq(get_sessionmaker(), row.id)
                     print(f"{doc.title} — {row.chunk_count} фрагментов — {doc.source_url}")
             except (DocumentError, httpx.HTTPError) as error:
                 print(f"{url}: {error}", file=sys.stderr)
@@ -158,6 +174,7 @@ async def _import_osu_documents(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(prog="app.cli")
     cmds = parser.add_subparsers(dest="cmd", required=True)
+    register_vk_commands(cmds)
     p = cmds.add_parser("create-staff", help="создать сотрудника или сменить пароль/роль")
     p.add_argument("login")
     p.add_argument("--name", help="отображаемое имя")
@@ -177,6 +194,9 @@ def main() -> int:
         "--student-docs", action="store_true", help="импортировать учебный и социальный разделы"
     )
     p.add_argument("--section", action="append", default=[], help="найти документы в разделе ОГУ")
+    p.add_argument(
+        "--university-docs", action="store_true", help="импортировать основные разделы сайта ОГУ"
+    )
     p.set_defaults(func=_kb_import_osu)
     p = cmds.add_parser("kb-reindex", help="переиндексировать документы базы знаний")
     g = p.add_mutually_exclusive_group()

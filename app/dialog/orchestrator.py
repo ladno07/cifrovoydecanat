@@ -9,9 +9,10 @@ from datetime import date
 
 from app.db.models import HandoffReason, MessageRole
 from app.dialog import texts
+from app.dialog.diagnostics import report_stage
 from app.dialog.events import OPERATOR_TOPIC
 from app.dialog.fsm import Ctx, FsmEngine, StepOutcome
-from app.dialog.intents import Classification, Intent, IntentClassifier
+from app.dialog.intents import Classification, Intent, IntentClassifier, information_topic
 from app.dialog.messages import Button, Incoming, Link, Outgoing
 from app.dialog.scenarios import ALL as SCENARIOS
 from app.dialog.scenarios import order_message, schedule_group, schedule_period
@@ -43,6 +44,23 @@ _CHANGE_SCHEDULE_GROUP = re.compile(
     r"(?:а\s+)?(?:друг(?:ая\s+группа|ую\s+группу)|для\s+другой\s+группы)[.!?]*",
     re.IGNORECASE,
 )
+_QUESTION_GUIDES = {
+    "attestation": (
+        "Уточните, вас интересует число попыток или срок закрытия задолженности?",
+        "Положение о промежуточной аттестации",
+        "https://www.osu.ru/doc/2433",
+    ),
+    "admissions": (
+        "Уточните год поступления и программу: бакалавриат, специалитет, магистратура или СПО.",
+        "Приёмная комиссия ОГУ",
+        "https://www.osu.ru/doc/72",
+    ),
+    "vuc": (
+        "Уточните, что вас интересует: сроки набора, документы или этапы отбора?",
+        "Правила поступления в ВУЦ",
+        "https://www.osu.ru/doc/5310",
+    ),
+}
 
 
 class Orchestrator:
@@ -64,6 +82,7 @@ class Orchestrator:
     async def handle(self, msg: Incoming, on_delta: DeltaSink | None = None) -> list[Outgoing]:
         t0 = time.perf_counter()
         if not await self.limiter.allow(msg.channel, msg.user_id, int(time.time() * 1000)):
+            await report_stage("rate_limited")
             return [Outgoing(texts.RATE_LIMITED)]
 
         account = await self.sv.accounts.get_or_create(msg.channel, msg.user_id)
@@ -73,6 +92,7 @@ class Orchestrator:
         await self.sv.journal.log(state.dialog_id, MessageRole.USER, msg.button or msg.text)
 
         if state.handed_off:
+            await report_stage("operator")
             # Диалог у оператора: сообщение уже в журнале, оператор видит его в панели
             await self.store.save(msg.channel, msg.user_id, state)
             await self.sv.events.publish(
@@ -96,6 +116,7 @@ class Orchestrator:
             button=msg.button,
             on_delta=on_delta,
         )
+        await report_stage("routing")
         replies, cls, sources = await self._route(ctx)
 
         latency = int((time.perf_counter() - t0) * 1000)
@@ -252,6 +273,7 @@ class Orchestrator:
         # FAQ раньше RAG: мгновенно, без LLM и работает при её недоступности
         hit = await self.sv.faq.match(ctx.text)
         if hit is not None:
+            await report_stage("faq")
             st.failures = 0
             return [Outgoing(hit.item.answer, RESOLVED_BUTTONS)], [
                 {"faq_id": hit.item.id, "score": round(hit.score, 3)}
@@ -260,6 +282,18 @@ class Orchestrator:
             answer = await self.sv.kb.answer(ctx.text, on_delta=ctx.on_delta)
         except KnowledgeBaseUnavailableError:
             return [Outgoing(texts.KB_UNAVAILABLE, MAIN_MENU)], None
+        if (topic := information_topic(ctx.text)) and (
+            answer is None or not answer.text or answer.confidence < self.sv.confidence_threshold
+        ):
+            st.failures = 0
+            prompt, title, url = _QUESTION_GUIDES[topic]
+            return [
+                Outgoing(
+                    f"Пока не нашёл точного ответа. {prompt}",
+                    [[Button("Связаться с сотрудником", "intent:operator")]],
+                    [Link(title, url)],
+                )
+            ], None
         if answer is None:
             st.failures += 1
             if st.failures >= REFUSALS_BEFORE_HANDOFF:
