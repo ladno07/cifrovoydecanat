@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 import tempfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -11,18 +12,33 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import httpx
 from lxml import etree, html
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 
+from app.db.models import FaqEntry, KbChunk
 from app.rag.documents import DocumentError, NewDocument
 
 OSU_DOCUMENT = "https://www.osu.ru/doc/2619"
 OSU_SOCIAL_DOCUMENTS = "https://www.osu.ru/doc/378"
 OSU_STUDENT_SECTIONS = (OSU_SOCIAL_DOCUMENTS, "https://www.osu.ru/doc/626")
+OSU_ADMISSIONS = "https://www.osu.ru/doc/72"
+OSU_VUC = "https://www.osu.ru/doc/5310"
+OSU_ATTESTATION = "https://www.osu.ru/doc/2433"
+OSU_UNIVERSITY_SECTIONS = (
+    OSU_ADMISSIONS,
+    *OSU_STUDENT_SECTIONS,
+    *(
+        f"https://www.osu.ru/doc/{number}"
+        for number in (4126, 461, 844, 377, 379, 382, 3306, 3533, 5736)
+    ),
+)
 OSU_PATH = "Университет → Официальные документы"
 SOCIAL_PATH = f"{OSU_PATH} → Социально-воспитательная работа → Стипендиальное обеспечение"
 HOSTS = {"osu.ru", "www.osu.ru"}
 ATTACHMENT = re.compile(
     r"^(?:приложение|бланк|форма|образец|перечень|инструкция|памятка)\b", re.IGNORECASE
 )
+ANNEX_NUMBER = re.compile(r"^приложение\s*(?:№\s*)?(\d+)\b", re.IGNORECASE)
 DOCUMENT_TITLES = (
     "положение ",
     "порядок ",
@@ -36,6 +52,48 @@ DOCUMENT_TITLES = (
 MAX_REDIRECTS = 5
 DOWNLOAD_SUFFIXES = {".pdf", ".docx", ".doc"}
 log = logging.getLogger(__name__)
+ATTESTATION_FAQ_ID = uuid.UUID("bf1d66cf-f456-4882-a663-0f5f4a739bff")
+
+
+async def sync_attestation_faq(sessionmaker, document_id: uuid.UUID) -> None:
+    async with sessionmaker() as session:
+        sections = await session.scalars(
+            select(KbChunk.text).where(KbChunk.document_id == document_id)
+        )
+        text = " ".join(" ".join(sections).lower().split())
+        if (
+            "не более двух раз в сроки, определяемые университетом" not in text
+            or "в индивидуальных графиках ликвидации академической задолженности" not in text
+        ):
+            log.warning("Положение ОГУ изменилось. Проверьте ответ FAQ о пересдачах.")
+            if entry := await session.get(FaqEntry, ATTESTATION_FAQ_ID):
+                entry.is_active = False
+                await session.commit()
+            return
+        await session.execute(
+            insert(FaqEntry)
+            .values(
+                id=ATTESTATION_FAQ_ID,
+                question="Сколько раз можно пересдать академическую задолженность и в какой срок?",
+                alt_questions=[
+                    "Сколько я могу досдавать хвост?",
+                    "Сколько раз можно пересдать хвост?",
+                    "Сколько времени есть, чтобы закрыть хвост?",
+                    "До какого срока нужно закрыть академическую задолженность?",
+                ],
+                answer=(
+                    "По положению ОГУ академическую задолженность по дисциплине или практике "
+                    "можно пересдать не более двух раз. Вторую пересдачу принимает комиссия. "
+                    "Конкретные сроки указаны в вашем индивидуальном графике ликвидации "
+                    "академической задолженности. Его утверждает декан факультета "
+                    "или директор института.\n\n"
+                    "Источник — Положение о промежуточной аттестации студентов ОГУ\n"
+                    f"{OSU_ATTESTATION}"
+                ),
+            )
+            .on_conflict_do_nothing(index_elements=[FaqEntry.id])
+        )
+        await session.commit()
 
 
 @dataclass(frozen=True)
@@ -105,12 +163,15 @@ class OsuDocuments:
             title = _text(link)
             href = urljoin(url, link.attrib["href"])
             parts = urlsplit(href)
-            if parts.netloc.lower() not in HOSTS or not title.lower().startswith(DOCUMENT_TITLES):
+            if parts.netloc.lower() not in HOSTS:
                 continue
             href = _published_url(href)
-            if re.fullmatch(r"/doc/\d+", parts.path):
+            policy = title.lower().startswith(DOCUMENT_TITLES)
+            if policy and re.fullmatch(r"/doc/\d+", parts.path):
                 found[href] = PublishedLink(href)
-            elif Path(parts.path).suffix.lower() in DOWNLOAD_SUFFIXES:
+            elif Path(parts.path).suffix.lower() in DOWNLOAD_SUFFIXES and (
+                policy or ATTACHMENT.match(title)
+            ):
                 # The section links to the consolidated file, with amendments listed separately.
                 path = f"{OSU_PATH} → {section} → {title}"
                 found[href] = PublishedLink(href, title, path)
@@ -198,20 +259,22 @@ class OsuDocuments:
             target = urljoin(url, link.attrib["href"])
             parts = urlsplit(target)
             if (
-                not ATTACHMENT.match(label)
+                not (ATTACHMENT.match(label) or (url == OSU_VUC and label))
                 or parts.netloc.lower() not in HOSTS
                 or Path(parts.path).suffix.lower() not in DOWNLOAD_SUFFIXES
             ):
                 continue
             href = _published_url(target)
-            if href == primary_url or parts.path in seen:
+            annex = ANNEX_NUMBER.match(label)
+            key = ("annex", annex[1]) if annex else ("path", parts.path)
+            if href == primary_url or key in seen:
                 continue
             try:
                 file_name, raw = await self._download(href)
             except (DocumentError, httpx.HTTPError) as error:
                 log.warning("Пропускаю вложение ОГУ %s: %s", href, error)
                 continue
-            seen.add(parts.path)
+            seen.add(key)
             documents.append(
                 NewDocument(
                     title=f"{title} — {label}"[:512],
